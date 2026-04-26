@@ -1,5 +1,4 @@
 name: notebooklm
-version: '3.9'
 
 services:
   # PostgreSQL Database
@@ -13,7 +12,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
       POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ../../config/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
@@ -42,8 +41,8 @@ services:
       QDRANT__SERVICE__GRPC_PORT: 6334
       QDRANT__LOG_LEVEL: ${QDRANT_LOG_LEVEL:-INFO}
     ports:
-      - "${QDRANT_PORT:-6333}:6333"    # HTTP API
-      - "${QDRANT_GRPC_PORT:-6334}:6334"    # gRPC API
+      - "${QDRANT_BIND_ADDRESS:-127.0.0.1}:${QDRANT_PORT:-6333}:6333"    # HTTP API
+      - "${QDRANT_BIND_ADDRESS:-127.0.0.1}:${QDRANT_GRPC_PORT:-6334}:6334"    # gRPC API
     volumes:
       - qdrant_data:/qdrant/storage
       - ./qdrant.yaml:/qdrant/config/production.yaml:ro
@@ -69,7 +68,7 @@ services:
     restart: unless-stopped
     command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "${REDIS_BIND_ADDRESS:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     networks:
@@ -95,7 +94,7 @@ services:
       ADMINER_DEFAULT_SERVER: postgres
       ADMINER_DESIGN: pepa-linha
     ports:
-      - "${ADMINER_PORT:-8080}:8080"
+      - "${ADMINER_BIND_ADDRESS:-127.0.0.1}:${ADMINER_PORT:-8080}:8080"
     networks:
       - notebooklm-network
     depends_on:
@@ -113,8 +112,8 @@ services:
     container_name: notebooklm-nginx
     restart: unless-stopped
     ports:
-      - "${NGINX_HTTP_PORT:-80}:80"
-      - "${NGINX_HTTPS_PORT:-443}:443"
+      - "${NGINX_BIND_ADDRESS:-0.0.0.0}:${NGINX_HTTP_PORT:-80}:80"
+      - "${NGINX_BIND_ADDRESS:-0.0.0.0}:${NGINX_HTTPS_PORT:-443}:443"
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
       - nginx_logs:/var/log/nginx
@@ -152,12 +151,51 @@ services:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - MODELS_DIR=/app/data/models
+      - LLM_MODEL_PATH=${LLM_MODEL_PATH:-}
+      - LLM_MODEL_NAME=${LLM_MODEL_NAME:-Qwen3-8B-Q4_K_M.gguf}
+      - LLM_MAX_TOKENS=${LLM_MAX_TOKENS:-1024}
+      - LLM_TEMPERATURE=${LLM_TEMPERATURE:-0.1}
+      - LLM_TOP_P=${LLM_TOP_P:-0.9}
+      - LLM_CONTEXT_LENGTH=${LLM_CONTEXT_LENGTH:-4096}
+      - LLAMACPP_N_GPU_LAYERS=${LLAMACPP_N_GPU_LAYERS:-0}
+      - LLAMACPP_N_BATCH=${LLAMACPP_N_BATCH:-64}
+      - LLAMACPP_N_THREADS=${LLAMACPP_N_THREADS:-4}
+      - LLAMACPP_VERBOSE=${LLAMACPP_VERBOSE:-false}
+      - EMBEDDING_MODEL_NAME=${EMBEDDING_MODEL_NAME:-Qwen/Qwen3-Embedding-0.6B}
+      - EMBEDDING_DIMENSION=${EMBEDDING_DIMENSION:-1024}
+      - RERANKER_MODEL_NAME=${RERANKER_MODEL_NAME:-BAAI/bge-reranker-v2-m3}
+      - ENABLE_RERANKING=${ENABLE_RERANKING:-true}
+      - SEMANTIC_THRESHOLD=${SEMANTIC_THRESHOLD:-0.3}
+      - TOP_K_RESULTS=${TOP_K_RESULTS:-10}
+      - SEMANTIC_WEIGHT=${SEMANTIC_WEIGHT:-0.7}
+      - BM25_WEIGHT=${BM25_WEIGHT:-0.3}
+      - CHUNK_SIZE=${CHUNK_SIZE:-20000}
+      - CHUNK_OVERLAP=${CHUNK_OVERLAP:-200}
+      - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-100}
+      - AGENT_ORCHESTRATOR=${AGENT_ORCHESTRATOR:-langgraph}
+      - AGENT_EXECUTION_MODE=${AGENT_EXECUTION_MODE:-max_parallel}
+      - AGENT_LLM_MAX_CONCURRENCY=${AGENT_LLM_MAX_CONCURRENCY:-1}
+      - AGENT_VISION_MAX_CONCURRENCY=${AGENT_VISION_MAX_CONCURRENCY:-2}
+      - AGENT_MAX_VERIFY_LOOPS=${AGENT_MAX_VERIFY_LOOPS:-1}
+      - AGENT_MAX_RETRIEVAL_LOOPS=${AGENT_MAX_RETRIEVAL_LOOPS:-2}
+      - AGENT_MAX_SUB_QUERIES=${AGENT_MAX_SUB_QUERIES:-4}
+      - AGENT_CHILD_TOP_K=${AGENT_CHILD_TOP_K:-8}
+      - AGENT_PARENT_TOP_K=${AGENT_PARENT_TOP_K:-4}
+      - AGENT_ENABLE_CHECKPOINTS=${AGENT_ENABLE_CHECKPOINTS:-true}
+      - AGENT_ENABLE_LLM_PLANNER=${AGENT_ENABLE_LLM_PLANNER:-true}
+      - AGENT_ENABLE_CONTEXT_COMPRESSION=${AGENT_ENABLE_CONTEXT_COMPRESSION:-true}
+      - VISION_PROVIDER=${VISION_PROVIDER:-gemini}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
+      - VISION_API_KEY=${VISION_API_KEY:-}
+      - VISION_MODEL=${VISION_MODEL:-gemini-2.5-flash}
+      - GEMINI_TEXT_MODEL=${GEMINI_TEXT_MODEL:-gemini-2.5-flash}
     ports:
-      - "${STREAMLIT_PORT:-8501}:8501"
+      - "${STREAMLIT_BIND_ADDRESS:-127.0.0.1}:${STREAMLIT_PORT:-8501}:8501"
     volumes:
       - app_data:/app/data
       - app_logs:/app/logs
-      - ./models:/app/data/models
+      - ${HOST_MODELS_DIR:-./models}:/app/data/models
       - ../../src:/app/src:ro  # Development mode
       - ../../config:/app/config:ro  # Development mode
     networks:
@@ -165,8 +203,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      # qdrant:
-      #   condition: service_healthy
+      qdrant:
+        condition: service_healthy
       redis:
         condition: service_healthy
     healthcheck:

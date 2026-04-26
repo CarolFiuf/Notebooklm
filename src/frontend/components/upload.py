@@ -1,11 +1,7 @@
 import streamlit as st
 import logging
-from typing import List, Dict, Optional, Tuple
-import os
-import tempfile
+from typing import Dict
 from pathlib import Path
-import hashlib
-import time
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
@@ -17,7 +13,7 @@ class UploadComponent:
         self.document_processor = document_processor
         self.db_session = db_session
         self.max_file_size = 100 * 1024 * 1024  # 100MB
-        self.supported_extensions = ['.pdf', '.txt', '.md', '.docx', '.doc']
+        self.supported_extensions = ['.pdf', '.txt', '.md', '.docx', '.doc', '.png', '.jpg', '.jpeg', '.webp', '.heic', '.heif']
     
     def render_upload_interface(self) -> bool:
         """Render enhanced upload interface with progress tracking"""
@@ -31,7 +27,7 @@ class UploadComponent:
         # File upload area
         uploaded_files = st.file_uploader(
             "Choose files to upload:",
-            type=['pdf', 'txt', 'md', 'docx', 'doc'],
+            type=['pdf', 'txt', 'md', 'docx', 'doc', 'png', 'jpg', 'jpeg', 'webp', 'heic', 'heif'],
             accept_multiple_files=True,
             help="Supported: PDF, TXT, MD, DOCX, DOC files (max 100MB each)"
         )
@@ -98,6 +94,7 @@ class UploadComponent:
             st.markdown("""
             - **PDF files**: Text-based PDFs work best
             - **Word files**: .docx and .doc formats supported
+            - **Images**: PNG, JPG, WEBP, HEIC, HEIF are routed through Gemini VLM
             - **Text files**: UTF-8 encoding preferred
             - **File size**: Max 100MB per file
             - **Quality**: Clear, well-formatted text gives better results
@@ -244,6 +241,9 @@ class UploadComponent:
         """Process a single uploaded file with detailed progress"""
         
         try:
+            from src.rag.embedding_pipeline import process_document_embeddings
+            from src.utils.file_utils import save_uploaded_file
+
             # Create expander for this file's progress
             with st.expander(f"📄 Processing {uploaded_file.name} ({file_number}/{total_files})", expanded=True):
                 
@@ -259,62 +259,39 @@ class UploadComponent:
                 status_text.text("💾 Saving file...")
                 progress_bar.progress(0.1)
                 
-                temp_path = self._save_uploaded_file(uploaded_file)
-                if not temp_path:
+                file_path, _ = save_uploaded_file(uploaded_file)
+                if not file_path:
                     st.error("Failed to save file")
                     return False
                 
-                # Step 2: Extract text
-                status_text.text("📖 Extracting text...")
+                # Step 2: Process document with the main pipeline.
+                status_text.text("📖 Processing document...")
                 progress_bar.progress(0.3)
                 
-                extracted_text = self.document_processor.extract_text(temp_path)
-                if not extracted_text:
-                    st.error("Failed to extract text")
-                    return False
-                
-                # Step 3: Create chunks
-                status_text.text("🧩 Creating chunks...")
-                progress_bar.progress(0.5)
-                
-                chunks = self.document_processor.create_chunks(
-                    extracted_text,
-                    chunk_size=settings['chunk_size'],
-                    chunk_overlap=settings['chunk_overlap'],
-                    strategy=settings['chunk_strategy']
-                )
-                
-                if not chunks:
-                    st.error("Failed to create chunks")
-                    return False
-                
-                # Step 4: Generate embeddings
-                status_text.text("🔢 Generating embeddings...")
-                progress_bar.progress(0.7)
-                
-                embeddings_success = self.document_processor.generate_embeddings(chunks)
-                if not embeddings_success:
-                    st.error("Failed to generate embeddings")
-                    return False
-                
-                # Step 5: Generate summary (if enabled)
-                summary = None
-                if settings['auto_summarize']:
-                    status_text.text("📝 Generating summary...")
-                    progress_bar.progress(0.9)
-                    
-                    summary = self._generate_document_summary(extracted_text[:2000])  # First 2000 chars
-                
-                # Step 6: Save to database
+                processed_doc = self.document_processor.process_document(file_path, uploaded_file.name)
+                chunk_count = int(processed_doc.get('total_chunks', 0) or 0)
+
+                # Step 3: Save to database
                 status_text.text("💾 Saving to database...")
-                progress_bar.progress(0.95)
-                
-                doc_id = self._save_document_to_db(
-                    uploaded_file, temp_path, len(chunks), summary
-                )
+                progress_bar.progress(0.55)
+                doc_id = self.document_processor.save_to_database(processed_doc)
                 
                 if not doc_id:
                     st.error("Failed to save to database")
+                    return False
+
+                # Step 4: Generate embeddings for new documents.
+                if processed_doc.get('already_exists'):
+                    status_text.text("Document already exists. Skipping embeddings.")
+                    progress_bar.progress(1.0)
+                    st.info(f"Document {uploaded_file.name} already exists.")
+                    return True
+
+                status_text.text("🔢 Generating embeddings...")
+                progress_bar.progress(0.75)
+                embedding_result = process_document_embeddings(doc_id)
+                if not embedding_result.get('success'):
+                    st.error(f"Failed to generate embeddings: {embedding_result.get('error', 'Unknown error')}")
                     return False
                 
                 # Complete
@@ -322,14 +299,7 @@ class UploadComponent:
                 status_text.text("✅ Processing complete!")
                 
                 # Show results
-                st.success(f"✅ Successfully processed {len(chunks)} chunks")
-                if summary:
-                    with st.expander("📋 Auto-generated Summary"):
-                        st.write(summary)
-                
-                # Cleanup
-                if temp_path:
-                    os.unlink(temp_path)
+                st.success(f"✅ Successfully processed {chunk_count} chunks")
                 
                 return True
                 
@@ -337,72 +307,3 @@ class UploadComponent:
             logger.error(f"Error processing file {uploaded_file.name}: {e}")
             st.error(f"Error processing file: {str(e)}")
             return False
-    
-    def _save_uploaded_file(self, uploaded_file) -> Optional[str]:
-        """Save uploaded file to temporary location"""
-        try:
-            # Create a temporary file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=Path(uploaded_file.name).suffix) as tmp_file:
-                tmp_file.write(uploaded_file.read())
-                return tmp_file.name
-        except Exception as e:
-            logger.error(f"Error saving uploaded file: {e}")
-            return None
-    
-    def _generate_document_summary(self, text: str) -> Optional[str]:
-        """Generate automatic document summary"""
-        try:
-            # Use the LLM service to generate summary
-            from src.serving.llm_service import LLMService
-            
-            llm_service = LLMService()
-            
-            prompt = f"""
-            Please provide a concise summary of this document in 2-3 sentences:
-
-            {text}
-
-            Summary:"""
-            
-            summary = llm_service.generate_response(prompt, max_tokens=150, temperature=0.1)
-            return summary.strip() if summary else None
-            
-        except Exception as e:
-            logger.error(f"Error generating summary: {e}")
-            return None
-    
-    def _save_document_to_db(self, uploaded_file, file_path: str, 
-                           chunk_count: int, summary: Optional[str]) -> Optional[int]:
-        """Save document metadata to database"""
-        from src.utils.database import Document
-        
-        try:
-            # Generate unique filename
-            original_name = uploaded_file.name
-            timestamp = int(time.time())
-            unique_filename = f"{timestamp}_{original_name}"
-            
-            # Create document record
-            document = Document(
-                filename=unique_filename,
-                original_filename=original_name,
-                file_path=file_path,
-                file_size=uploaded_file.size,
-                file_type=Path(original_name).suffix.lower(),
-                processing_status='completed',
-                total_chunks=chunk_count,
-                summary=summary,
-                upload_date=datetime.utcnow(),
-                created_at=datetime.utcnow()
-            )
-            
-            self.db_session.add(document)
-            self.db_session.commit()
-            
-            logger.info(f"Document saved to DB: {document.id}")
-            return document.id
-            
-        except Exception as e:
-            logger.error(f"Error saving document to DB: {e}")
-            self.db_session.rollback()
-            return None

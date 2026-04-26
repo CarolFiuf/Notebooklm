@@ -4,6 +4,7 @@ Consolidated from config.py + vietnam_legal_config.py (removed unused configs)
 """
 import os
 from pathlib import Path
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 from typing import List
 
@@ -80,11 +81,60 @@ class Settings(BaseSettings):
 
     # File Processing
     MAX_FILE_SIZE_MB: int = 100
-    SUPPORTED_FORMATS: List[str] = [".pdf", ".txt", ".md", ".docx", ".doc"]
+    SUPPORTED_IMAGE_FORMATS: List[str] = [".png", ".jpg", ".jpeg", ".webp", ".heic", ".heif"]
+    SUPPORTED_FORMATS: List[str] = [".pdf", ".txt", ".md", ".docx", ".doc"] + SUPPORTED_IMAGE_FORMATS
 
     # Streamlit Configuration
     STREAMLIT_SERVER_PORT: int = 8501
     STREAMLIT_SERVER_ADDRESS: str = "0.0.0.0"
+
+    # ========================================================================
+    # Multi-Agent Orchestration
+    # ========================================================================
+    AGENT_ORCHESTRATOR: str = "langgraph"
+    AGENT_EXECUTION_MODE: str = "max_parallel"
+    AGENT_LLM_MAX_CONCURRENCY: int = 1
+    AGENT_VISION_MAX_CONCURRENCY: int = 2
+    AGENT_MAX_VERIFY_LOOPS: int = 1
+    AGENT_MAX_RETRIEVAL_LOOPS: int = 2
+    AGENT_MAX_SUB_QUERIES: int = 4
+    AGENT_CHILD_TOP_K: int = 8
+    AGENT_PARENT_TOP_K: int = 4
+    AGENT_ENABLE_CHECKPOINTS: bool = True
+    AGENT_TRACE_MAX_ITEMS: int = 50
+    AGENT_ENABLE_LLM_PLANNER: bool = True
+    AGENT_ENABLE_CONTEXT_COMPRESSION: bool = True
+
+    # Vision / image processing
+    VISION_PROVIDER: str = "gemini"  # gemini or disabled
+    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", ""))
+    VISION_API_KEY: str = os.getenv("VISION_API_KEY", os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", "")))
+    VISION_MODEL: str = os.getenv("VISION_MODEL", os.getenv("GEMINI_MODEL", "gemini-2.5-flash"))
+    GEMINI_TEXT_MODEL: str = os.getenv("GEMINI_TEXT_MODEL", os.getenv("VISION_MODEL", os.getenv("GEMINI_MODEL", "gemini-2.5-flash")))
+    VISION_TIMEOUT_SECONDS: int = 180
+    VISION_INLINE_MAX_MB: int = 18
+    IMAGE_ASSETS_DIR: Path = DATA_DIR / "assets"
+
+    @field_validator("DEBUG", mode="before")
+    @classmethod
+    def parse_debug_flag(cls, value):
+        if isinstance(value, str) and value.lower() in {"release", "prod", "production"}:
+            return False
+        return value
+
+    @field_validator("VISION_PROVIDER", mode="before")
+    @classmethod
+    def normalize_vision_provider(cls, value):
+        if isinstance(value, str) and value.lower() in {"hybrid", "api", "local"}:
+            return "gemini"
+        return value
+
+    @field_validator("VISION_MODEL", mode="before")
+    @classmethod
+    def normalize_vision_model(cls, value):
+        if isinstance(value, str) and "qwen" in value.lower():
+            return "gemini-2.5-flash"
+        return value
 
     # ========================================================================
     # Evaluation Configuration (RAGAS)
@@ -144,7 +194,7 @@ settings = Settings()
 # Ensure directories exist
 for directory in [settings.DATA_DIR, settings.DOCUMENTS_DIR,
                   settings.EMBEDDINGS_DIR, settings.MODELS_DIR, settings.LOGS_DIR,
-                  settings.EVAL_RESULTS_DIR]:
+                  settings.EVAL_RESULTS_DIR, settings.IMAGE_ASSETS_DIR]:
     directory.mkdir(parents=True, exist_ok=True)
 
 

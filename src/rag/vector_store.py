@@ -267,6 +267,19 @@ class QdrantVectorStore:
                 "metadata": clean_metadata,
                 "created_at": current_time
             }
+
+            # Additive multimodal payload fields for image/page/table artifacts.
+            for key in ["modality", "asset_id", "page_number", "bbox", "layout_type", "ocr_confidence"]:
+                if key in clean_metadata:
+                    payload[key] = clean_metadata[key]
+
+            # Agentic RAG V2 parent-child retrieval payload fields.
+            for key in ["parent_chunk_id", "chunk_role", "legal_path", "content_hash"]:
+                value = chunk.get(key)
+                if value is None:
+                    value = clean_metadata.get(key)
+                if value is not None:
+                    payload[key] = value
             
             return payload
             
@@ -441,7 +454,17 @@ class QdrantVectorStore:
                         'content': payload.get('content', ''),
                         'metadata': payload.get('metadata', {}),
                         'score': float(result.score),
-                        'created_at': payload.get('created_at')
+                        'created_at': payload.get('created_at'),
+                        'modality': payload.get('modality'),
+                        'asset_id': payload.get('asset_id'),
+                        'page_number': payload.get('page_number'),
+                        'bbox': payload.get('bbox'),
+                        'layout_type': payload.get('layout_type'),
+                        'ocr_confidence': payload.get('ocr_confidence'),
+                        'parent_chunk_id': payload.get('parent_chunk_id'),
+                        'chunk_role': payload.get('chunk_role'),
+                        'legal_path': payload.get('legal_path'),
+                        'content_hash': payload.get('content_hash'),
                     }
                     results.append(processed_result)
             

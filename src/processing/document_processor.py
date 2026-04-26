@@ -11,11 +11,12 @@ from langchain.docstore.document import Document as LangChainDocument
 from config.settings import settings
 from config.settings import LEGAL_CHUNKING_CONFIG
 from src.utils.exceptions import DocumentProcessingError, UnsupportedFileTypeError
-from src.utils.database import get_db_session, Document, DocumentChunk
+from src.utils.database import get_db_session, Document, DocumentChunk, DocumentAsset
 from src.utils.models import DocumentCreate
 from src.utils.file_utils import generate_file_hash, generate_content_hash, get_file_info
 from src.utils.legal_extractor import VietnameseLegalExtractor
-from .extractors import PDFExtractor, TextExtractor, WordExtractor
+from src.agents.tools.vision_tools import VisionTool
+from .extractors import PDFExtractor, TextExtractor, WordExtractor, ImageExtractor
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ class DocumentProcessor:
         self.pdf_extractor = PDFExtractor()
         self.text_extractor = TextExtractor()
         self.word_extractor = WordExtractor()
+        self.image_extractor = ImageExtractor()
 
         # Initialize legal extractor for Vietnamese legal documents
         self.legal_extractor = VietnameseLegalExtractor()
@@ -49,7 +51,13 @@ class DocumentProcessor:
             '.txt': self.text_extractor,
             '.md': self.text_extractor,
             '.docx': self.word_extractor,
-            '.doc': self.word_extractor
+            '.doc': self.word_extractor,
+            '.png': self.image_extractor,
+            '.jpg': self.image_extractor,
+            '.jpeg': self.image_extractor,
+            '.webp': self.image_extractor,
+            '.heic': self.image_extractor,
+            '.heif': self.image_extractor,
         }
 
         logger.info(f"DocumentProcessor initialized with legal_chunking={use_legal_chunking}, "
@@ -83,22 +91,28 @@ class DocumentProcessor:
             text_content, extraction_metadata = self._extract_text(
                 file_path, file_info['file_type']
             )
+            original_extraction_metadata = extraction_metadata.copy() if isinstance(extraction_metadata, dict) else {}
+
+            if file_info['file_type'] == '.pdf' and len((text_content or '').strip()) < 100:
+                gemini_text, gemini_metadata = self._extract_scan_pdf_with_gemini(file_path)
+                if gemini_text.strip():
+                    text_content = gemini_text
+                    original_extraction_metadata.update(gemini_metadata)
 
             # Step 3.5: Extract legal metadata if enabled (simplified - only essential fields)
             legal_metadata = {}
             if self.use_legal_chunking and text_content:
                 legal_metadata = self.legal_extractor.extract_metadata(text_content)
 
-                # 🔧 SIMPLIFIED: Only use essential legal metadata (4 fields)
-                # Override extraction_metadata with only legal fields
-                extraction_metadata = legal_metadata.copy()
+                # Keep multimodal extraction metadata, then add essential legal metadata.
+                extraction_metadata = original_extraction_metadata.copy()
+                extraction_metadata.update(legal_metadata)
                 extraction_metadata['is_legal_document'] = bool(legal_metadata.get('document_type'))
 
                 logger.info(f"Legal metadata extracted: {legal_metadata.get('document_type')} - "
                            f"{legal_metadata.get('document_number')}")
             else:
-                # For non-legal documents, clear all extraction metadata
-                extraction_metadata = {}
+                extraction_metadata = original_extraction_metadata
 
             # Step 4: Create chunks
             chunks = self._create_chunks(text_content, extraction_metadata)
@@ -220,6 +234,43 @@ class DocumentProcessor:
         except Exception as e:
             logger.error(f"Text extraction failed for {file_path}: {e}")
             raise DocumentProcessingError(f"Text extraction failed: {e}")
+
+    def _extract_scan_pdf_with_gemini(self, file_path: str) -> tuple[str, Dict[str, Any]]:
+        """Fallback scanned-PDF extraction through Gemini VLM."""
+        try:
+            vision_tool = VisionTool()
+            result = vision_tool.extract_document_text(file_path)
+            if result.get('error'):
+                logger.warning(f"Gemini VLM PDF fallback failed: {result['error']}")
+                return "", {}
+
+            text = result.get('text', '') or result.get('caption', '') or ''
+            metadata = {
+                "modality": "image",
+                "layout_type": "vlm_extraction",
+                "ocr_confidence": None,
+                "extraction_engine": "gemini_vlm",
+                "vision_model": vision_tool.model,
+                "image_artifact": {
+                    "asset_type": "pdf_document",
+                    "modality": "image",
+                    "file_path": file_path,
+                    "page_number": None,
+                    "ocr_text": text,
+                    "extracted_text": text,
+                    "layout_json": result.get("layout_json") or {
+                        "engine": "gemini_vlm",
+                        "model": vision_tool.model,
+                    },
+                    "caption": result.get("caption"),
+                    "confidence": None,
+                },
+            }
+            logger.info(f"Gemini VLM extracted {len(text)} chars from scanned PDF")
+            return text, metadata
+        except Exception as exc:
+            logger.warning(f"Gemini VLM PDF fallback failed: {exc}")
+            return "", {}
     
     def _create_chunks(self, text: str, metadata: Dict[str, Any]) -> List[Dict[str, Any]]:
         """
@@ -248,54 +299,115 @@ class DocumentProcessor:
             raise DocumentProcessingError(f"Chunk creation failed: {e}")
 
     def _create_legal_chunks(self, text: str, metadata: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Create chunks using Vietnamese legal structure (Điều, Khoản, etc.)"""
+        """Create parent/child chunks using Vietnamese legal structure."""
         try:
             chunk_size = LEGAL_CHUNKING_CONFIG['chunk_size']
             chunk_overlap = LEGAL_CHUNKING_CONFIG['chunk_overlap']
+            structure = self.legal_extractor.extract_structure(text)
 
-            # Use legal extractor to split by structure
-            legal_chunks = self.legal_extractor.split_by_legal_structure(
-                text, chunk_size, chunk_overlap
-            )
+            if not structure.get('articles'):
+                return self._create_standard_chunks(text, metadata)
 
-            # Convert to our format
             chunk_list = []
-            for idx, legal_chunk in enumerate(legal_chunks):
-                chunk_content = legal_chunk['content'].strip()
+            chunk_index = 0
+            articles = structure['articles']
 
-                # Build enhanced metadata
-                chunk_metadata = {
+            for i, article in enumerate(articles):
+                start = article['position']
+                end = articles[i + 1]['position'] if i + 1 < len(articles) else len(text)
+                article_content = text[start:end].strip()
+                if len(article_content) < 100:
+                    continue
+
+                parent_chapter = self.legal_extractor._find_parent_structure(article['position'], structure['chapters'])
+                parent_section = self.legal_extractor._find_parent_structure(article['position'], structure['sections'])
+                parent_key = f"article:{article['number']}"
+                legal_path = {
+                    'chapter': parent_chapter['number'] if parent_chapter else None,
+                    'section': parent_section['number'] if parent_section else None,
+                    'article': article['number'],
+                }
+
+                parent_metadata = {
                     **metadata,
-                    'chunk_size': len(chunk_content),
-                    'chunk_id': f"chunk_{idx}",
-                    'chunk_hash': generate_content_hash(chunk_content),
-                    'chunk_type': legal_chunk.get('type', 'unknown'),
+                    'chunk_size': len(article_content),
+                    'chunk_id': f"chunk_{chunk_index}",
+                    'chunk_hash': generate_content_hash(article_content),
+                    'chunk_type': 'article_parent',
+                    'chunk_role': 'parent',
+                    'parent_key': parent_key,
+                    **legal_path,
                 }
+                chunk_list.append({
+                    'chunk_index': chunk_index,
+                    'content': article_content,
+                    'retrieval_text': None,
+                    'chunk_role': 'parent',
+                    'parent_key': parent_key,
+                    'legal_path': legal_path,
+                    'content_hash': generate_content_hash(article_content),
+                    'metadata': parent_metadata,
+                })
+                chunk_index += 1
 
-                # Add legal structure info if available
-                if 'article' in legal_chunk:
-                    chunk_metadata['article'] = legal_chunk['article']
-                if 'chapter' in legal_chunk:
-                    chunk_metadata['chapter'] = legal_chunk['chapter']
-                if 'section' in legal_chunk:
-                    chunk_metadata['section'] = legal_chunk['section']
+                if len(article_content) <= chunk_size:
+                    child_chunks = [{'content': article_content, 'type': 'article_child'}]
+                else:
+                    child_chunks = self.legal_extractor._split_long_article(
+                        article_content,
+                        chunk_size,
+                        chunk_overlap,
+                        start_position=start
+                    )
 
-                chunk_data = {
-                    'chunk_index': idx,
-                    'content': chunk_content,
-                    'metadata': chunk_metadata
-                }
+                for child in child_chunks:
+                    child_content = child.get('content', '').strip()
+                    if len(child_content) < 80:
+                        continue
+                    child_metadata = {
+                        **metadata,
+                        'chunk_size': len(child_content),
+                        'chunk_id': f"chunk_{chunk_index}",
+                        'chunk_hash': generate_content_hash(child_content),
+                        'chunk_type': child.get('type', 'article_child'),
+                        'chunk_role': 'child',
+                        'parent_key': parent_key,
+                        **legal_path,
+                    }
+                    retrieval_text = self._build_child_retrieval_text(child_content, legal_path, metadata)
+                    chunk_list.append({
+                        'chunk_index': chunk_index,
+                        'content': child_content,
+                        'retrieval_text': retrieval_text,
+                        'chunk_role': 'child',
+                        'parent_key': parent_key,
+                        'legal_path': legal_path,
+                        'content_hash': generate_content_hash(child_content),
+                        'metadata': child_metadata,
+                    })
+                    chunk_index += 1
 
-                # Only add non-empty chunks
-                if chunk_data['content']:
-                    chunk_list.append(chunk_data)
-
-            logger.info(f"Created {len(chunk_list)} legal-aware chunks from {len(text)} characters")
+            logger.info(f"Created {len(chunk_list)} parent/child legal chunks from {len(text)} characters")
             return chunk_list
 
         except Exception as e:
             logger.error(f"Error in legal chunking, falling back to standard: {e}")
             return self._create_standard_chunks(text, metadata)
+
+    def _build_child_retrieval_text(self, content: str, legal_path: Dict[str, Any], metadata: Dict[str, Any]) -> str:
+        citation_parts = []
+        if metadata.get('document_type'):
+            citation_parts.append(str(metadata['document_type']))
+        if metadata.get('document_number'):
+            citation_parts.append(f"số {metadata['document_number']}")
+        if legal_path.get('chapter'):
+            citation_parts.append(f"Chương {legal_path['chapter']}")
+        if legal_path.get('section'):
+            citation_parts.append(f"Mục {legal_path['section']}")
+        if legal_path.get('article'):
+            citation_parts.append(f"Điều {legal_path['article']}")
+        prefix = " - ".join(citation_parts)
+        return f"{prefix}\n{content}" if prefix else content
 
     def _create_standard_chunks(self, text: str, metadata: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Create chunks using standard LangChain text splitter"""
@@ -313,12 +425,18 @@ class DocumentProcessor:
             chunk_data = {
                 'chunk_index': idx,
                 'content': chunk_content,
+                'retrieval_text': chunk_content,
+                'chunk_role': 'legacy',
+                'parent_key': None,
+                'legal_path': chunk.metadata.get('legal_path'),
+                'content_hash': generate_content_hash(chunk_content),
                 'metadata': {
                     **chunk.metadata,
                     'chunk_size': len(chunk_content),
                     'chunk_id': f"chunk_{idx}",
                     'chunk_hash': generate_content_hash(chunk_content),
-                    'chunk_type': 'standard'
+                    'chunk_type': 'standard',
+                    'chunk_role': 'legacy'
                 }
             }
 
@@ -392,45 +510,45 @@ class DocumentProcessor:
                 else:
                     raise e
 
-            # 🔧 FIX: Use bulk insert for better performance
             chunks_count = len(processed_doc['chunks'])
-
-            if chunks_count > 100:
-                # For large documents, use bulk_insert_mappings (faster)
-                logger.info(f"Using bulk insert for {chunks_count} chunks")
-
-                chunk_mappings = []
-                for chunk in processed_doc['chunks']:
-                    chunk_mappings.append({
-                        'document_id': doc_record.id,
-                        'chunk_index': chunk['chunk_index'],
-                        'content': chunk['content'],
-                        'chunk_metadata': chunk['metadata']
-                    })
-
-                # Bulk insert in batches of 500
-                batch_size = 500
-                for i in range(0, len(chunk_mappings), batch_size):
-                    batch = chunk_mappings[i:i + batch_size]
-                    db.bulk_insert_mappings(DocumentChunk, batch)
-                    logger.debug(f"Inserted batch {i//batch_size + 1}/{(len(chunk_mappings)-1)//batch_size + 1}")
-            else:
-                # For small documents, use add_all (better for relationships)
-                logger.info(f"Using add_all for {chunks_count} chunks")
-                chunk_records = []
-                for chunk in processed_doc['chunks']:
-                    chunk_record = DocumentChunk(
-                        document_id=doc_record.id,
-                        chunk_index=chunk['chunk_index'],
-                        content=chunk['content'],
-                        chunk_metadata=chunk['metadata']
-                    )
-                    chunk_records.append(chunk_record)
-
-                db.add_all(chunk_records)
+            self._save_chunks(db, doc_record.id, processed_doc['chunks'])
 
             # Update processing status
             doc_record.processing_status = "completed"
+
+            # Persist standalone Gemini VLM image/document artifact after document_id is known.
+            image_artifact = (processed_doc.get('metadata') or {}).get('image_artifact')
+            if image_artifact:
+                asset_record = DocumentAsset(
+                    document_id=doc_record.id,
+                    asset_type=image_artifact.get('asset_type', 'image'),
+                    modality=image_artifact.get('modality', 'image'),
+                    file_path=image_artifact.get('file_path'),
+                    page_number=image_artifact.get('page_number'),
+                    ocr_text=image_artifact.get('ocr_text'),
+                    layout_json=image_artifact.get('layout_json'),
+                    caption=image_artifact.get('caption'),
+                    confidence=image_artifact.get('confidence'),
+                    asset_metadata={
+                        'source': 'document_upload',
+                        'original_filename': processed_doc.get('original_filename')
+                    }
+                )
+                db.add(asset_record)
+                db.flush()
+
+                # Backfill asset_id into chunk metadata before commit so Qdrant payloads get it later.
+                for chunk_record in db.query(DocumentChunk).filter(
+                    DocumentChunk.document_id == doc_record.id
+                ).all():
+                    metadata = chunk_record.chunk_metadata or {}
+                    metadata['asset_id'] = asset_record.id
+                    metadata.setdefault('page_number', image_artifact.get('page_number'))
+                    metadata.setdefault('modality', image_artifact.get('modality', 'image'))
+                    metadata.setdefault('layout_type', 'vlm_extraction')
+                    metadata.setdefault('ocr_confidence', image_artifact.get('confidence'))
+                    metadata.setdefault('extraction_engine', 'gemini_vlm')
+                    chunk_record.chunk_metadata = metadata
 
             # Commit all changes
             db.commit()
@@ -445,6 +563,72 @@ class DocumentProcessor:
             raise DocumentProcessingError(f"Database save failed: {e}")
         finally:
             db.close()
+
+    def _save_chunks(self, db: Any, document_id: int, chunks: List[Dict[str, Any]]) -> None:
+        """Persist chunks while preserving parent-child relationships."""
+        has_parent_child = any(
+            chunk.get('chunk_role') in {'parent', 'child'} or chunk.get('parent_key')
+            for chunk in chunks
+        )
+
+        if has_parent_child:
+            logger.info(f"Using relationship-aware insert for {len(chunks)} parent/child chunks")
+            parent_ids: Dict[str, int] = {}
+
+            for chunk in chunks:
+                if chunk.get('chunk_role') != 'parent':
+                    continue
+                record = DocumentChunk(**self._chunk_record_kwargs(document_id, chunk, parent_chunk_id=None))
+                db.add(record)
+                db.flush()
+                parent_key = chunk.get('parent_key')
+                if parent_key:
+                    parent_ids[str(parent_key)] = record.id
+
+            for chunk in chunks:
+                if chunk.get('chunk_role') == 'parent':
+                    continue
+                parent_key = chunk.get('parent_key')
+                parent_id = parent_ids.get(str(parent_key)) if parent_key else None
+                db.add(DocumentChunk(**self._chunk_record_kwargs(document_id, chunk, parent_chunk_id=parent_id)))
+            return
+
+        if len(chunks) > 100:
+            logger.info(f"Using bulk insert for {len(chunks)} chunks")
+            chunk_mappings = [
+                self._chunk_record_kwargs(document_id, chunk, parent_chunk_id=None)
+                for chunk in chunks
+            ]
+            batch_size = 500
+            for i in range(0, len(chunk_mappings), batch_size):
+                batch = chunk_mappings[i:i + batch_size]
+                db.bulk_insert_mappings(DocumentChunk, batch)
+                logger.debug(f"Inserted batch {i//batch_size + 1}/{(len(chunk_mappings)-1)//batch_size + 1}")
+            return
+
+        logger.info(f"Using add_all for {len(chunks)} chunks")
+        db.add_all(
+            DocumentChunk(**self._chunk_record_kwargs(document_id, chunk, parent_chunk_id=None))
+            for chunk in chunks
+        )
+
+    def _chunk_record_kwargs(
+        self,
+        document_id: int,
+        chunk: Dict[str, Any],
+        parent_chunk_id: Optional[int],
+    ) -> Dict[str, Any]:
+        return {
+            'document_id': document_id,
+            'parent_chunk_id': parent_chunk_id,
+            'chunk_index': chunk['chunk_index'],
+            'chunk_role': chunk.get('chunk_role') or 'legacy',
+            'content': chunk.get('content') or '',
+            'retrieval_text': chunk.get('retrieval_text'),
+            'content_hash': chunk.get('content_hash'),
+            'legal_path': chunk.get('legal_path'),
+            'chunk_metadata': chunk.get('metadata') or {},
+        }
     
     def get_processing_stats(self) -> Dict[str, Any]:
         """Get processing statistics"""

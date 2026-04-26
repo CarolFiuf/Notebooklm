@@ -17,6 +17,8 @@ from src.utils.database import init_database, get_db_session, Document
 from src.utils.file_utils import save_uploaded_file
 from src.processing.document_processor import process_and_save_document
 from src.rag.rag_engine import initialize_rag_system
+from src.agents.orchestrator import initialize_agent_system
+from src.agents.tools.image_tools import persist_uploaded_asset
 from src.utils.exceptions import NotebookLMError
 from src.rag.embedding_pipeline import process_document_embeddings
 
@@ -81,6 +83,8 @@ def initialize_session_state():
     """Initialize Streamlit session state variables"""
     if 'rag_engine' not in st.session_state:
         st.session_state.rag_engine = None
+    if 'agent_orchestrator' not in st.session_state:
+        st.session_state.agent_orchestrator = None
     if 'conversation_history' not in st.session_state:
         st.session_state.conversation_history = []
     if 'session_id' not in st.session_state:
@@ -106,13 +110,17 @@ def initialize_system():
             # Initialize RAG engine
             rag_engine = initialize_rag_system()
             logger.info("✅ RAG engine initialized")
+
+            # Initialize multi-agent orchestrator around the existing RAG engine
+            agent_orchestrator = initialize_agent_system(rag_engine)
+            logger.info("✅ Multi-agent orchestrator initialized")
             
-            return rag_engine, True
+            return rag_engine, agent_orchestrator, True
             
     except Exception as e:
         logger.error(f"System initialization failed: {e}")
         st.error(f"❌ System initialization failed: {str(e)}")
-        return None, False
+        return None, None, False
 
 def display_header():
     """Display application header"""
@@ -126,8 +134,8 @@ def handle_file_upload():
     uploaded_files = st.sidebar.file_uploader(
         "Choose files",
         accept_multiple_files=True,
-        type=['pdf', 'txt', 'md', 'docx', 'doc'],
-        help="Upload PDF, TXT, Markdown, or Word files (max 100MB each)",
+        type=['pdf', 'txt', 'md', 'docx', 'doc', 'png', 'jpg', 'jpeg', 'webp', 'heic', 'heif'],
+        help="Upload PDF, TXT, Markdown, Word, or image files (max 100MB each)",
         key="file_uploader"
     )
     
@@ -274,7 +282,10 @@ def display_document_library():
         status_emoji = get_status_emoji(doc['processing_status'])
 
         # Add legal document indicator
-        legal_metadata = doc.get('document_metadata', {}).get('legal_metadata', {})
+        doc_metadata = doc.get('document_metadata', {}) or {}
+        legal_metadata = doc_metadata.get('legal_metadata') or (
+            doc_metadata if doc_metadata.get('document_type') else {}
+        )
         legal_indicator = ""
         if legal_metadata and legal_metadata.get('document_type'):
             legal_indicator = "⚖️ "  # Legal document indicator
@@ -310,7 +321,10 @@ def display_document_library():
             st.write("**Uploaded:**", doc['upload_date'].strftime('%Y-%m-%d %H:%M'))
 
             # Show legal metadata if available
-            legal_metadata = doc.get('document_metadata', {}).get('legal_metadata', {})
+            doc_metadata = doc.get('document_metadata', {}) or {}
+            legal_metadata = doc_metadata.get('legal_metadata') or (
+                doc_metadata if doc_metadata.get('document_type') else {}
+            )
             if legal_metadata and legal_metadata.get('document_type'):
                 st.markdown("---")
                 st.markdown("**⚖️ Thông Tin Pháp Lý:**")
@@ -424,12 +438,12 @@ def display_chat_interface(selected_doc_ids: List[int]):
         with col1:
             st.subheader("Normal Chat Mode")
         with col2:
-            st.info("Direct LLM")
+            st.info("Agent Mode")
 
         st.markdown("""
-        **Chatting directly with Qwen3-8B LLM** (no document context)
+        **Chatting through the multi-agent orchestrator** (no document context)
 
-        💡 **Tip**: Upload and select documents to enable RAG mode for document-based Q&A
+        💡 **Tip**: Upload/select documents for RAG mode, or attach images/PDF scans for the Image Agent
         """)
     else:
         # RAG Mode (with documents)
@@ -437,7 +451,7 @@ def display_chat_interface(selected_doc_ids: List[int]):
         with col1:
             st.subheader("Chat with Your Documents")
         with col2:
-            st.success(f"RAG Mode ({len(selected_doc_ids)} docs)")
+            st.success(f"Agent RAG Mode ({len(selected_doc_ids)} docs)")
 
     # Show getting started info only if no conversation history and no documents
     if not selected_doc_ids and not st.session_state.conversation_history:
@@ -545,11 +559,28 @@ def display_conversation_history():
                             st.markdown("---")
 
 def handle_chat_input(selected_doc_ids: List[int]):
-    """Handle chat input and response generation - supports both RAG and Normal Chat modes"""
+    """Handle chat input through the multi-agent orchestrator."""
+
+    if not st.session_state.agent_orchestrator:
+        st.error("❌ Multi-agent orchestrator is not initialized.")
+        return
+
+    # Optional image/PDF attachments for the image agent.
+    uploaded_assets = st.file_uploader(
+        "Attach images or PDFs for the Gemini VLM Agent",
+        type=["png", "jpg", "jpeg", "webp", "heic", "heif", "pdf"],
+        accept_multiple_files=True,
+        key="agent_asset_uploader",
+        help="Ảnh/PDF sẽ được gửi trực tiếp tới Gemini VLM API. Cần cấu hình GEMINI_API_KEY hoặc GOOGLE_API_KEY.",
+    )
+
+    use_vision = bool(uploaded_assets)
 
     # Dynamic chat input placeholder based on mode
     if selected_doc_ids:
         placeholder = "Ask a question about your documents..."
+    elif uploaded_assets:
+        placeholder = "Ask about the attached image/PDF, or request text extraction..."
     else:
         placeholder = "Ask me anything..."
 
@@ -564,128 +595,54 @@ def handle_chat_input(selected_doc_ids: List[int]):
         with st.chat_message("assistant", avatar="🤖"):
             with st.spinner("Thinking..."):
                 try:
-                    if selected_doc_ids:
-                        # ========== RAG MODE ==========
-                        # Query RAG system with document context
-                        response = st.session_state.rag_engine.query(
-                            question=user_question,
-                            document_ids=selected_doc_ids,
-                            top_k=5,
-                            session_id=st.session_state.session_id
-                        )
+                    image_inputs = []
+                    for uploaded_asset in uploaded_assets or []:
+                        saved_path = persist_uploaded_asset(uploaded_asset)
+                        image_inputs.append({
+                            "file_path": saved_path,
+                            "filename": uploaded_asset.name,
+                            "content_type": uploaded_asset.type,
+                            "force_vision": use_vision,
+                        })
 
-                        # Display answer
-                        answer = response['answer']
-                        sources = response.get('sources', [])
-                        response_time = response.get('response_time_ms', 0)
+                    response = st.session_state.agent_orchestrator.invoke({
+                        "question": user_question,
+                        "document_ids": selected_doc_ids or None,
+                        "top_k": 5,
+                        "session_id": st.session_state.session_id,
+                        "images": image_inputs,
+                        "use_vision": use_vision,
+                    })
 
+                    answer = response.get('answer', '')
+                    sources = response.get('sources', [])
+                    response_time = response.get('response_time_ms', 0)
+                    route = response.get('route', 'normal_chat')
+                    verification = response.get('verification', {})
+
+                    if response.get("requires_clarification"):
+                        st.info(answer)
+                    else:
                         st.write(answer)
 
-                        # Display response metrics
-                        col1, col2, col3 = st.columns([2, 1, 1])
-                        with col1:
-                            st.caption(f"⚡ Response time: {response_time}ms")
-                        with col2:
-                            st.caption(f"📊 Sources: {len(sources)}")
-                        with col3:
-                            st.caption(f"📄 Documents: {len(selected_doc_ids)}")
+                    col1, col2, col3, col4 = st.columns([2, 1, 1, 1])
+                    with col1:
+                        st.caption(f"⚡ Response time: {response_time}ms")
+                    with col2:
+                        st.caption(f"🧭 Route: {route}")
+                    with col3:
+                        st.caption(f"📊 Sources: {len(sources)}")
+                    with col4:
+                        grounded = verification.get("grounded")
+                        st.caption(f"✅ Verified: {grounded if grounded is not None else 'n/a'}")
 
-                        # Display sources with legal structure info
-                        if sources:
-                            with st.expander(f"📚 Sources ({len(sources)} found)", expanded=False):
-                                for i, source in enumerate(sources):
-                                    # Build source header with legal structure
-                                    source_header = f"**Source {i+1}: {source.get('document_filename', 'Unknown')}**"
+                    _display_agent_sources(sources)
+                    _display_image_artifacts(response.get("image_artifacts", []))
+                    _display_agent_trace(response, verification)
 
-                                    # Add legal structure info if available
-                                    metadata = source.get('metadata', {})
-                                    legal_parts = []
-
-                                    if metadata.get('chapter'):
-                                        legal_parts.append(f"Chương {metadata['chapter']}")
-                                    if metadata.get('section'):
-                                        legal_parts.append(f"Mục {metadata['section']}")
-                                    if metadata.get('article'):
-                                        legal_parts.append(f"Điều {metadata['article']}")
-
-                                    if legal_parts:
-                                        source_header += f" *({' - '.join(legal_parts)})*"
-
-                                    st.markdown(source_header)
-
-                                    col1, col2 = st.columns([3, 1])
-                                    with col1:
-                                        content_preview = source.get('content_preview', source.get('content', ''))
-                                        st.write(content_preview)
-
-                                    with col2:
-                                        score = source.get('score', 0)
-                                        st.metric("Relevance", f"{score:.3f}")
-
-                                        # Show chunk type if legal document
-                                        chunk_type = metadata.get('chunk_type')
-                                        if chunk_type and chunk_type != 'standard':
-                                            st.caption(f"Type: {chunk_type}")
-
-                                    if i < len(sources) - 1:
-                                        st.markdown("---")
-
-                        # Add to conversation history
+                    if not response.get("requires_clarification"):
                         st.session_state.conversation_history.append(
                             (user_question, answer, sources)
-                        )
-
-                    else:
-                        # ========== NORMAL CHAT MODE ==========
-                        # Direct LLM call without document context
-                        import time
-                        start_time = time.time()
-
-                        # Build chat prompt using Qwen's ChatML format
-                        system_prompt = """Bạn là trợ lý AI chuyên về pháp luật Việt Nam. Trả lời ngắn gọn, rõ ràng bằng tiếng Việt."""
-
-                        chat_prompt = f"""<|im_start|>system
-{system_prompt}<|im_end|>
-<|im_start|>user
-{user_question}<|im_end|>
-<|im_start|>assistant
-"""
-
-                        # 🔍 DEBUG: Log prompt being sent
-                        logger.info("=" * 80)
-                        logger.info("[NORMAL CHAT MODE] Prompt being sent to LLM:")
-                        logger.info("=" * 80)
-                        logger.info(chat_prompt)
-                        logger.info("=" * 80)
-
-                        # Call LLM service directly
-                        answer = st.session_state.rag_engine.llm_service.generate_response(
-                            prompt=chat_prompt,
-                            max_tokens=1024,
-                            temperature=0.7
-                        )
-
-                        # 🔍 DEBUG: Log final answer shown to user
-                        logger.info("[NORMAL CHAT MODE] Final answer shown to user:")
-                        logger.info("=" * 80)
-                        logger.info(answer)
-                        logger.info("=" * 80)
-
-                        response_time = int((time.time() - start_time) * 1000)
-
-                        # Display answer
-                        st.write(answer)
-
-                        # Display response metrics
-                        col1, col2 = st.columns([2, 1])
-                        with col1:
-                            st.caption(f"⚡ Response time: {response_time}ms")
-                        with col2:
-                            st.caption("Normal Chat Mode")
-
-                        # Add to conversation history (no sources)
-                        st.session_state.conversation_history.append(
-                            (user_question, answer, [])
                         )
 
                 except Exception as e:
@@ -697,6 +654,86 @@ def handle_chat_input(selected_doc_ids: List[int]):
                     st.session_state.conversation_history.append(
                         (user_question, error_response, [])
                     )
+
+def _display_agent_sources(sources: List[Dict[str, Any]]):
+    """Display text and image sources returned by the agent graph."""
+    if not sources:
+        return
+
+    with st.expander(f"📚 Sources ({len(sources)} found)", expanded=False):
+        for i, source in enumerate(sources):
+            source_type = source.get("source_type", "text")
+            source_header = f"**Source {i+1}: {source.get('document_filename', 'Unknown')}**"
+            if source_type == "image":
+                source_header += " *(Gemini VLM)*"
+
+            metadata = source.get('metadata', {})
+            legal_parts = []
+            if metadata.get('chapter'):
+                legal_parts.append(f"Chương {metadata['chapter']}")
+            if metadata.get('section'):
+                legal_parts.append(f"Mục {metadata['section']}")
+            if metadata.get('article'):
+                legal_parts.append(f"Điều {metadata['article']}")
+            if legal_parts:
+                source_header += f" *({' - '.join(legal_parts)})*"
+
+            st.markdown(source_header)
+            col1, col2 = st.columns([3, 1])
+            with col1:
+                content_preview = source.get('content_preview', source.get('content', ''))
+                st.write(content_preview)
+            with col2:
+                score = source.get('score', 0)
+                st.metric("Relevance", f"{score:.3f}" if isinstance(score, (int, float)) else str(score))
+                if source.get("asset_id"):
+                    st.caption(f"Asset: {source['asset_id']}")
+            if i < len(sources) - 1:
+                st.markdown("---")
+
+def _display_image_artifacts(image_artifacts: List[Dict[str, Any]]):
+    if not image_artifacts:
+        return
+
+    with st.expander(f"🖼️ Image Artifacts ({len(image_artifacts)})", expanded=False):
+        for artifact in image_artifacts:
+            st.markdown(f"**{artifact.get('filename') or artifact.get('file_path') or 'Image'}**")
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.caption(f"Asset ID: {artifact.get('asset_id') or 'n/a'}")
+            with col2:
+                confidence = artifact.get("confidence")
+                st.caption(f"Confidence: {confidence:.2f}" if isinstance(confidence, (int, float)) else "Confidence: n/a")
+            with col3:
+                st.caption(f"Gemini VLM: {artifact.get('used_vision', False)}")
+            if artifact.get("caption"):
+                st.write(artifact["caption"])
+            extracted_text = artifact.get("extracted_text") or artifact.get("ocr_text")
+            if extracted_text:
+                st.code(extracted_text[:1000])
+            if artifact.get("error"):
+                st.warning(artifact["error"])
+
+def _display_agent_trace(response: Dict[str, Any], verification: Dict[str, Any]):
+    trace = response.get("agent_trace", [])
+    if not trace and not verification:
+        return
+
+    with st.expander("🧠 Agent Trace", expanded=False):
+        if verification:
+            st.json(verification)
+        if response.get("plan"):
+            st.markdown("**Plan**")
+            st.json(response.get("plan"))
+        if response.get("sub_queries"):
+            st.markdown("**Sub-queries**")
+            st.write(response.get("sub_queries"))
+        if response.get("evidence_grade"):
+            st.markdown("**Evidence grade**")
+            st.json(response.get("evidence_grade"))
+        st.caption(f"Retries: {response.get('retry_count', 0)}")
+        for event in trace[-10:]:
+            st.write(f"{event.get('node')}: {event.get('message')}")
 
 def display_system_status():
     """Display system status in sidebar - FIXED for Qdrant"""
@@ -718,6 +755,9 @@ def display_system_status():
                 emoji = "✅" if status else "❌"
                 display_name = component_names.get(component, component.replace('_', ' ').title())
                 st.sidebar.write(f"{emoji} {display_name}")
+
+            agent_status = "✅" if st.session_state.agent_orchestrator else "❌"
+            st.sidebar.write(f"{agent_status} Multi-Agent Orchestrator")
         
         except Exception as e:
             st.sidebar.error(f"❌ Health check failed: {str(e)}")
@@ -753,9 +793,10 @@ def main():
         
         # Initialize system if not already done
         if not st.session_state.system_initialized:
-            rag_engine, success = initialize_system()
+            rag_engine, agent_orchestrator, success = initialize_system()
             if success:
                 st.session_state.rag_engine = rag_engine
+                st.session_state.agent_orchestrator = agent_orchestrator
                 st.session_state.system_initialized = True
                 st.success("✅ System initialized successfully!")
                 st.rerun()

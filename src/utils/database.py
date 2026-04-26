@@ -45,6 +45,7 @@ class Document(Base):
     
     # ✅ ADDED: Relationship to chunks
     chunks = relationship("DocumentChunk", back_populates="document", cascade="all, delete-orphan")
+    assets = relationship("DocumentAsset", back_populates="document", cascade="all, delete-orphan")
     
     def __repr__(self):
         return f"<Document(id={self.id}, filename='{self.original_filename}')>"
@@ -55,8 +56,14 @@ class DocumentChunk(Base):
     id = Column(Integer, primary_key=True, index=True)
     document_id = Column(Integer, ForeignKey('documents.id', ondelete='CASCADE'), 
                         nullable=False, index=True)  # ✅ ADDED ForeignKey
+    parent_chunk_id = Column(Integer, ForeignKey('document_chunks.id', ondelete='CASCADE'),
+                             nullable=True, index=True)
     chunk_index = Column(Integer, nullable=False)
+    chunk_role = Column(String(50), nullable=False, default="legacy", index=True)
     content = Column(Text, nullable=False)
+    retrieval_text = Column(Text, nullable=True)
+    content_hash = Column(String(64), nullable=True, index=True)
+    legal_path = Column(JSON, nullable=True)
     chunk_metadata = Column(JSON, nullable=True)
     embedding_id = Column(String(100), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -67,6 +74,8 @@ class DocumentChunk(Base):
     # ✅ ADDED: Composite index for better query performance
     __table_args__ = (
         Index('idx_doc_chunk', 'document_id', 'chunk_index'),
+        Index('idx_doc_chunk_role', 'document_id', 'chunk_role'),
+        Index('idx_doc_parent_chunk', 'document_id', 'parent_chunk_id'),
     )
     
     def __repr__(self):
@@ -91,6 +100,62 @@ class Conversation(Base):
     
     def __repr__(self):
         return f"<Conversation(id={self.id}, session='{self.session_id}')>"
+
+class DocumentAsset(Base):
+    __tablename__ = "document_assets"
+
+    id = Column(Integer, primary_key=True, index=True)
+    document_id = Column(Integer, ForeignKey('documents.id', ondelete='CASCADE'),
+                         nullable=True, index=True)
+    asset_type = Column(String(50), nullable=False, index=True)
+    modality = Column(String(50), nullable=False, default="image", index=True)
+    file_path = Column(Text, nullable=True)
+    page_number = Column(Integer, nullable=True, index=True)
+    bbox = Column(JSON, nullable=True)
+    ocr_text = Column(Text, nullable=True)
+    layout_json = Column(JSON, nullable=True)
+    caption = Column(Text, nullable=True)
+    confidence = Column(Float, nullable=True)
+    asset_metadata = Column("metadata", JSON, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    document = relationship("Document", back_populates="assets")
+
+    __table_args__ = (
+        Index('idx_asset_document_page', 'document_id', 'page_number'),
+        Index('idx_asset_type_modality', 'asset_type', 'modality'),
+    )
+
+    def __repr__(self):
+        return f"<DocumentAsset(id={self.id}, type='{self.asset_type}', doc_id={self.document_id})>"
+
+class AgentRun(Base):
+    __tablename__ = "agent_runs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    run_id = Column(String(100), nullable=False, unique=True, index=True)
+    session_id = Column(String(100), nullable=True, index=True)
+    route = Column(String(100), nullable=True, index=True)
+    status = Column(String(50), nullable=False, default="started", index=True)
+    timings = Column(JSON, nullable=True)
+    trace_summary = Column(JSON, nullable=True)
+    planner_output = Column(JSON, nullable=True)
+    evidence_grades = Column(JSON, nullable=True)
+    retry_count = Column(Integer, default=0)
+    request = Column(JSON, nullable=True)
+    response = Column(JSON, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        Index('idx_agent_runs_session_created', 'session_id', 'created_at'),
+        Index('idx_agent_runs_route_status', 'route', 'status'),
+    )
+
+    def __repr__(self):
+        return f"<AgentRun(run_id='{self.run_id}', route='{self.route}', status='{self.status}')>"
 
 # ✅ ADDED: Import Index for composite indexes
 
@@ -140,6 +205,8 @@ def get_database_stats() -> dict:
             'total_documents': db.query(Document).count(),
             'total_chunks': db.query(DocumentChunk).count(),
             'total_conversations': db.query(Conversation).count(),
+            'total_assets': db.query(DocumentAsset).count(),
+            'total_agent_runs': db.query(AgentRun).count(),
             'completed_documents': db.query(Document).filter(
                 Document.processing_status == 'completed'
             ).count()

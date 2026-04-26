@@ -1,0 +1,82 @@
+name: notebooklm
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: notebooklm-caddy
+    restart: unless-stopped
+    environment:
+      APP_DOMAIN: ${AZURE_APP_DOMAIN:?Set AZURE_APP_DOMAIN in your production .env}
+    ports:
+      - "${CADDY_HTTP_PORT:-80}:80"
+      - "${CADDY_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - notebooklm-network
+    depends_on:
+      notebooklm-app:
+        condition: service_healthy
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  notebooklm-app:
+    environment:
+      - ENVIRONMENT=production
+      - DEBUG=false
+      - LLAMACPP_N_THREADS=${LLAMACPP_N_THREADS:-8}
+      - AGENT_LLM_MAX_CONCURRENCY=${AGENT_LLM_MAX_CONCURRENCY:-1}
+      - AGENT_VISION_MAX_CONCURRENCY=${AGENT_VISION_MAX_CONCURRENCY:-2}
+
+  adminer:
+    profiles:
+      - debug
+
+volumes:
+  postgres_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/postgres
+  qdrant_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/qdrant
+  redis_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/redis
+  app_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/app_data
+  app_logs:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/app_logs
+  caddy_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/caddy_data
+  caddy_config:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/caddy_config

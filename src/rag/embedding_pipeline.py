@@ -138,20 +138,33 @@ class EmbeddingPipeline:
             skipped = 0
             
             for chunk in chunks:
-                content = (chunk.content or "").strip()
+                if getattr(chunk, "chunk_role", "legacy") == "parent":
+                    skipped += 1
+                    continue
+
+                content = (getattr(chunk, "retrieval_text", None) or chunk.content or "").strip()
                 if not content:
                     skipped += 1
                     continue
+                metadata = dict(chunk.chunk_metadata or {})
+                metadata.setdefault("parent_chunk_id", getattr(chunk, "parent_chunk_id", None))
+                metadata.setdefault("chunk_role", getattr(chunk, "chunk_role", "legacy"))
+                metadata.setdefault("legal_path", getattr(chunk, "legal_path", None))
+                metadata.setdefault("content_hash", getattr(chunk, "content_hash", None))
                 chunks_data.append({
                     'chunk_index': chunk.chunk_index,
                     'content': content,
-                    'metadata': chunk.chunk_metadata or {}
+                    'parent_chunk_id': getattr(chunk, "parent_chunk_id", None),
+                    'chunk_role': getattr(chunk, "chunk_role", "legacy"),
+                    'legal_path': getattr(chunk, "legal_path", None),
+                    'content_hash': getattr(chunk, "content_hash", None),
+                    'metadata': metadata
                 })
                 texts.append(content)
             
             if skipped:
                 logger.warning(
-                    f"Filtered out {skipped} empty chunk(s) for document {document_id}"
+                    f"Filtered out {skipped} non-embeddable/empty chunk(s) for document {document_id}"
                 )
             
             return chunks_data, texts

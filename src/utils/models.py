@@ -6,7 +6,7 @@ import json
 class DocumentBase(BaseModel):
     """Base document model"""
     original_filename: str = Field(..., min_length=1, max_length=255)
-    file_type: str = Field(..., pattern=r'^\.(pdf|txt|md|docx|doc)$')
+    file_type: str = Field(..., pattern=r'^\.(pdf|txt|md|docx|doc|png|jpg|jpeg|webp|heic|heif)$')
     
     @validator('original_filename')
     def validate_filename(cls, v):
@@ -72,6 +72,11 @@ class ChunkResponse(ChunkBase):
     """Chunk response model"""
     id: int
     document_id: int
+    parent_chunk_id: Optional[int] = None
+    chunk_role: Optional[str] = None
+    retrieval_text: Optional[str] = None
+    content_hash: Optional[str] = None
+    legal_path: Optional[Dict[str, Any]] = None
     embedding_id: Optional[str] = None
     created_at: datetime
     
@@ -105,6 +110,44 @@ class ConversationResponse(ConversationBase):
     response_time_ms: Optional[int] = None
     created_at: datetime
     
+    class Config:
+        from_attributes = True
+
+class DocumentAssetResponse(BaseModel):
+    """Image/page/table/chart artifact attached to a document or agent run."""
+
+    id: int
+    document_id: Optional[int] = None
+    asset_type: str
+    modality: str
+    file_path: Optional[str] = None
+    page_number: Optional[int] = None
+    bbox: Optional[Dict[str, Any]] = None
+    ocr_text: Optional[str] = None
+    layout_json: Optional[Dict[str, Any]] = None
+    caption: Optional[str] = None
+    confidence: Optional[float] = None
+    metadata: Optional[Dict[str, Any]] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+class AgentRunResponse(BaseModel):
+    """Agent workflow audit response."""
+
+    run_id: str
+    session_id: Optional[str] = None
+    route: Optional[str] = None
+    status: str
+    timings: Optional[Dict[str, Any]] = None
+    trace_summary: Optional[List[Dict[str, Any]]] = None
+    planner_output: Optional[Dict[str, Any]] = None
+    evidence_grades: Optional[Dict[str, Any]] = None
+    retry_count: int = 0
+    error: Optional[str] = None
+    created_at: datetime
+
     class Config:
         from_attributes = True
 
@@ -185,6 +228,11 @@ def chunk_db_to_response(chunk: 'DocumentChunk') -> ChunkResponse:
         chunk_index=chunk.chunk_index,
         content=chunk.content,
         chunk_metadata=chunk.chunk_metadata,
+        parent_chunk_id=getattr(chunk, 'parent_chunk_id', None),
+        chunk_role=getattr(chunk, 'chunk_role', None),
+        retrieval_text=getattr(chunk, 'retrieval_text', None),
+        content_hash=getattr(chunk, 'content_hash', None),
+        legal_path=getattr(chunk, 'legal_path', None),
         embedding_id=chunk.embedding_id,
         created_at=chunk.created_at
     )
@@ -200,4 +248,38 @@ def conversation_db_to_response(conversation: 'Conversation') -> ConversationRes
         sources=conversation.sources,
         response_time_ms=conversation.response_time_ms,
         created_at=conversation.created_at
+    )
+
+def asset_db_to_response(asset: 'DocumentAsset') -> DocumentAssetResponse:
+    """Convert database asset to response model."""
+    return DocumentAssetResponse(
+        id=asset.id,
+        document_id=asset.document_id,
+        asset_type=asset.asset_type,
+        modality=asset.modality,
+        file_path=asset.file_path,
+        page_number=asset.page_number,
+        bbox=asset.bbox,
+        ocr_text=asset.ocr_text,
+        layout_json=asset.layout_json,
+        caption=asset.caption,
+        confidence=asset.confidence,
+        metadata=asset.asset_metadata,
+        created_at=asset.created_at
+    )
+
+def agent_run_db_to_response(run: 'AgentRun') -> AgentRunResponse:
+    """Convert database agent run to response model."""
+    return AgentRunResponse(
+        run_id=run.run_id,
+        session_id=run.session_id,
+        route=run.route,
+        status=run.status,
+        timings=run.timings,
+        trace_summary=run.trace_summary,
+        planner_output=getattr(run, 'planner_output', None),
+        evidence_grades=getattr(run, 'evidence_grades', None),
+        retry_count=getattr(run, 'retry_count', 0) or 0,
+        error=run.error,
+        created_at=run.created_at
     )
