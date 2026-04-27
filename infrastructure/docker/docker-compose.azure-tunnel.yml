@@ -1,0 +1,46 @@
+name: notebooklm
+
+services:
+  notebooklm-app:
+    environment:
+      - ENVIRONMENT=production
+      - DEBUG=false
+      - LLAMACPP_N_THREADS=${LLAMACPP_N_THREADS:-8}
+      - AGENT_LLM_MAX_CONCURRENCY=${AGENT_LLM_MAX_CONCURRENCY:-1}
+      - AGENT_VISION_MAX_CONCURRENCY=${AGENT_VISION_MAX_CONCURRENCY:-2}
+
+  adminer:
+    profiles:
+      - debug
+
+volumes:
+  postgres_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/postgres
+  qdrant_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/qdrant
+  redis_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/redis
+  app_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/app_data
+  app_logs:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${AZURE_DATA_DIR:-/mnt/notebooklm}/app_logs

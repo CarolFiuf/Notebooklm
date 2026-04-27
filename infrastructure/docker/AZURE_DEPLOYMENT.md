@@ -1,35 +1,34 @@
-# Azure Production Deployment
+# Azure Deployment Without a Domain
 
-This project runs on Azure as a single Ubuntu VM with Docker Compose. The app, Postgres, Qdrant, and Redis stay on the Docker network. Caddy is the only public entry point on ports 80 and 443.
+Use this mode when you do not have a domain yet. The app is not exposed to the public internet. You access Streamlit through an SSH tunnel.
 
-## 1. Azure Resources
+## 1. Azure VM
 
-- Create an Ubuntu 24.04 LTS x64 VM, starting at 8 vCPU / 32 GB RAM.
-- Attach a managed data disk of at least 256 GB and mount it at `/mnt/notebooklm`.
-- Configure the Network Security Group:
+- Ubuntu 24.04 LTS x64.
+- Start with 8 vCPU / 32 GB RAM.
+- Attach a data disk of at least 256 GB and mount it at `/mnt/notebooklm`.
+- NSG inbound rules:
   - Allow TCP 22 only from your IP.
-  - Allow TCP 80 and 443 from the internet.
-  - Do not allow 8501, 8080, 5432, 6333, 6334, 6379 from the internet.
-- Point your DNS `A` record to the VM public IP.
+  - Do not open 8501, 8080, 5432, 6333, 6334, or 6379.
 
 ## 2. VM Setup
 
-Install Docker Engine and the Docker Compose plugin, then clone or copy this repository to the VM.
+Install Docker and clone this repo on the VM.
 
-Create the data directories:
+Create data directories:
 
 ```bash
-sudo mkdir -p /mnt/notebooklm/{postgres,qdrant,redis,app_data,app_logs,caddy_data,caddy_config,models}
+sudo mkdir -p /mnt/notebooklm/{postgres,qdrant,redis,app_data,app_logs,models}
 sudo chown -R "$USER":"$USER" /mnt/notebooklm
 ```
 
-Copy the llama.cpp model file to:
+Place the llama.cpp model here:
 
-```bash
+```text
 /mnt/notebooklm/models/Qwen3-8B-Q4_K_M.gguf
 ```
 
-Create the production environment file:
+Create the VM environment file:
 
 ```bash
 cp infrastructure/docker/.env.azure.example .env
@@ -37,19 +36,16 @@ cp infrastructure/docker/.env.azure.example .env
 
 Edit `.env` and set:
 
-- `AZURE_APP_DOMAIN`
 - `POSTGRES_PASSWORD`
 - `GEMINI_API_KEY`
 
-## 3. Run
-
-From the repository root:
+## 3. Run on the VM
 
 ```bash
 docker compose \
   --env-file .env \
   -f infrastructure/docker/docker-compose.yml \
-  -f infrastructure/docker/docker-compose.azure.yml \
+  -f infrastructure/docker/docker-compose.azure-tunnel.yml \
   up -d --build
 ```
 
@@ -59,24 +55,24 @@ Check status:
 docker compose \
   --env-file .env \
   -f infrastructure/docker/docker-compose.yml \
-  -f infrastructure/docker/docker-compose.azure.yml \
+  -f infrastructure/docker/docker-compose.azure-tunnel.yml \
   ps
 ```
 
-Open `https://<AZURE_APP_DOMAIN>`.
+## 4. Connect From Your Computer
 
-## 4. Existing Databases
-
-For a fresh database, `config/init.sql` initializes the schema. If you restore an older database, run the additive migrations after Postgres is up:
+Run this on your local computer:
 
 ```bash
-docker compose --env-file .env -f infrastructure/docker/docker-compose.yml -f infrastructure/docker/docker-compose.azure.yml exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < migrations/add_agent_assets.sql
-
-docker compose --env-file .env -f infrastructure/docker/docker-compose.yml -f infrastructure/docker/docker-compose.azure.yml exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < migrations/add_agentic_rag_v2.sql
+ssh -L 8501:127.0.0.1:8501 azureuser@<AZURE_VM_PUBLIC_IP>
 ```
 
-## 5. Operations
+Open:
 
-- Use Azure disk snapshots for regular backups.
-- Use `docker stats` to watch CPU and memory.
-- If the VM is memory constrained, reduce concurrency in `.env` or resize the VM to 64 GB RAM.
+```text
+http://localhost:8501
+```
+
+## 5. Later, When You Have a Domain
+
+Add a reverse proxy with HTTPS and open only ports 80 and 443. Until then, keep the app private through SSH tunnel.
