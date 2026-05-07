@@ -44,14 +44,13 @@ class Settings(BaseSettings):
     QDRANT_USE_HTTPS: bool = False
 
     # LLM Configuration - llama.cpp
-    LLM_MODEL_PATH: str = ""  
-    # LLM_MODEL_NAME: str = "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
-    LLM_MODEL_NAME: str = "Qwen3-8B-Q4_K_M.gguf"
-    # LLM_MODEL_URL: str = "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+    LLM_MODEL_PATH: str = ""
+    LLM_MODEL_NAME: str = "gemma-4-26b-a4b-it-Q4_K_M.gguf"
+    LLM_MODEL_FAMILY: str = "gemma"  # "gemma" | "qwen" - controls chat template & stop tokens
     LLM_MAX_TOKENS: int = 2048
     LLM_TEMPERATURE: float = 0.1
     LLM_TOP_P: float = 0.9
-    LLM_CONTEXT_LENGTH: int = 8192  # Increased to 4096 to handle larger context windows
+    LLM_CONTEXT_LENGTH: int = 8192  # Larger context window for Gemma 4 26B-A4B-it.
 
     # llama.cpp specific settings
     LLAMACPP_N_GPU_LAYERS: int = 0
@@ -121,6 +120,14 @@ class Settings(BaseSettings):
         if isinstance(value, str) and value.lower() in {"release", "prod", "production"}:
             return False
         return value
+
+    @field_validator("LLM_MODEL_FAMILY", mode="before")
+    @classmethod
+    def normalize_model_family(cls, value):
+        normalized = str(value or "gemma").strip().lower()
+        if "qwen" in normalized:
+            return "qwen"
+        return "gemma"
 
     @field_validator("VISION_PROVIDER", mode="before")
     @classmethod

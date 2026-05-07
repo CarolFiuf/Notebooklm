@@ -29,10 +29,19 @@ class LlamaCppService:
         self.n_threads = settings.LLAMACPP_N_THREADS
         self.verbose = settings.LLAMACPP_VERBOSE
         
+        self.model_family = (getattr(settings, "LLM_MODEL_FAMILY", "gemma") or "gemma").lower()
+
         self.llm = None
         self._lock = threading.Lock()
         self._ensure_model_exists()
         self._initialize_llm()
+
+    def _default_stop_tokens(self) -> List[str]:
+        """Stop tokens by model family. Gemma uses <end_of_turn>/<eos>; Qwen uses <|im_end|>."""
+        if self.model_family == "gemma":
+            return ["<end_of_turn>", "<eos>", "</s>", "<start_of_turn>"]
+        # Qwen / ChatML default
+        return ["</s>", "<|endoftext|>", "<|im_end|>", "Human:", "User:"]
     
     def _ensure_model_exists(self):
         """Check that model file exists (no auto-download)"""
@@ -216,15 +225,9 @@ class LlamaCppService:
                 "temperature": temperature or self.temperature,
                 "top_p": top_p or self.top_p,
                 "echo": False,
-                "stop": stop or ["</s>", "<|endoftext|>", "<|im_end|>", "Human:", "User:"],
+                "stop": stop or self._default_stop_tokens(),
                 "stream": False,
-                # Anti-loop sampling for Qwen3 thinking mode: paragraph-level
-                # repetition (~400 tokens apart) is invisible to the default
-                # 64-token repeat window, so widen it and add a frequency
-                # penalty that targets repeated tokens across the whole output.
-                "repeat_penalty": 1.15,
-                "frequency_penalty": 0.3,
-                "presence_penalty": 0.2,
+                "repeat_penalty": 1.1,
             }
 
             # Generate response
@@ -243,9 +246,10 @@ class LlamaCppService:
                 logger.info(generated_text)
                 logger.info("=" * 80)
 
-                # ✅ FIX: Remove thinking/reasoning content from Qwen models
-                # Qwen models use <think>...</think> tags for reasoning
-                generated_text = self._strip_thinking_content(generated_text)
+                # Qwen3 emits <think>...</think> reasoning blocks. Gemma-it does
+                # not, so skip the stripper to avoid cutting legitimate output.
+                if self.model_family != "gemma":
+                    generated_text = self._strip_thinking_content(generated_text)
 
                 # 🔍 DEBUG: Log cleaned output after stripping
                 logger.info("[CLEANED OUTPUT - AFTER STRIPPING]")
@@ -317,7 +321,7 @@ class LlamaCppService:
                 "temperature": temperature or self.temperature,
                 "top_p": top_p or self.top_p,
                 "echo": False,
-                "stop": stop or ["</s>", "<|endoftext|>", "<|im_end|>"],
+                "stop": stop or self._default_stop_tokens(),
                 "stream": True
             }
 

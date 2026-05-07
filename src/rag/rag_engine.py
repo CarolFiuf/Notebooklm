@@ -16,12 +16,15 @@ from src.serving.llm_service import LlamaCppService  # UPDATED import
 from src.serving.prompts.rag_prompts import (
     rag_chat_prompt,
     summary_prompt,
-    RAG_SYSTEM_PROMPT  # Keep for tokenization
+    RAG_SYSTEM_PROMPT,
+    RAG_USER_PROMPT,
+    format_chat_prompt,
 )
 from src.serving.prompts.legal_prompts import (
     legal_qa_prompt,
     legal_summary_prompt,
-    LEGAL_SYSTEM_PROMPT
+    LEGAL_SYSTEM_PROMPT,
+    LEGAL_USER_PROMPT_TEMPLATE,
 )
 from src.utils.database import get_db_session, Document, Conversation
 from src.utils.models import QueryRequest, QueryResponse, SourceInfo
@@ -247,7 +250,7 @@ class RAGEngine:
             if use_legal is None:
                 use_legal = self.use_legal_prompts
 
-            max_new_tokens = 1024
+            max_new_tokens = int(getattr(self.llm_service, "max_tokens", settings.LLM_MAX_TOKENS) or 1024)
 
             # ✅ FIX: Tokenize context and question ONCE
             context_tokens = self.llm_service.tokenize(context)
@@ -290,12 +293,22 @@ class RAGEngine:
                     truncated_tokens = context_tokens[:max(available_context_tokens, 100)]
                     context = self.llm_service.detokenize(truncated_tokens)
 
-            # Build final prompt (only once!) using appropriate LangChain template
+            # Build final prompt using the model family's native chat template
+            # (Gemma <start_of_turn> / Qwen ChatML). LangChain's .format() emits
+            # generic "System:\nHuman:" text which the base GGUF doesn't recognise.
             if use_legal:
-                prompt = legal_qa_prompt.format(context=context, question=question)
+                user_msg = LEGAL_USER_PROMPT_TEMPLATE.format(context=context, question=question)
+                prompt = format_chat_prompt(
+                    system=LEGAL_SYSTEM_PROMPT, user=user_msg,
+                    family=self.llm_service.model_family,
+                )
                 logger.debug("Using legal-specific prompt for Vietnamese legal documents")
             else:
-                prompt = rag_chat_prompt.format(context=context, question=question)
+                user_msg = RAG_USER_PROMPT.format(context=context, question=question)
+                prompt = format_chat_prompt(
+                    system=RAG_SYSTEM_PROMPT, user=user_msg,
+                    family=self.llm_service.model_family,
+                )
                 logger.debug("Using standard RAG prompt")
 
             # Generate response

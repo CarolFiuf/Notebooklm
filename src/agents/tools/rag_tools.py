@@ -60,18 +60,17 @@ class RAGAnswerTool:
             "Bạn là trợ lý AI chuyên về pháp luật Việt Nam. "
             "Trả lời ngắn gọn, rõ ràng bằng tiếng Việt."
         )
-        prompt = (
-            "<|im_start|>system\n"
-            f"{system_prompt}<|im_end|>\n"
-            "<|im_start|>user\n"
-            f"{question}<|im_end|>\n"
-            "<|im_start|>assistant\n"
+        from src.serving.prompts.rag_prompts import format_chat_prompt
+        prompt = format_chat_prompt(
+            system=system_prompt,
+            user=question,
+            family=getattr(self.rag_engine.llm_service, "model_family", "gemma"),
         )
 
         with llm_semaphore:
             return self.rag_engine.llm_service.generate_response(
                 prompt=prompt,
-                max_tokens=1024,
+                max_tokens=getattr(self.rag_engine.llm_service, "max_tokens", 1024),
                 temperature=0.7,
             )
 

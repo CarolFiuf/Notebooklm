@@ -119,6 +119,40 @@ comparison_prompt = PromptTemplate(
 )
 
 # ============================================================================
+# Chat-template formatting (per model family)
+# ============================================================================
+
+def format_chat_prompt(system: str, user: str, family: str = "gemma") -> str:
+    """
+    Render a (system, user) pair into the raw chat template expected by the
+    target model family. Gemma-it has no native system role, so the system
+    instruction is folded into the first user turn.
+
+    Args:
+        system: System / instruction text (may be empty).
+        user: User message.
+        family: "gemma" or "qwen".
+
+    Returns:
+        Prompt string ready to feed llama.cpp's raw completion API.
+    """
+    family = (family or "gemma").lower()
+    if family == "gemma":
+        first_turn = f"{system.strip()}\n\n{user}" if system and system.strip() else user
+        return (
+            f"<start_of_turn>user\n{first_turn}<end_of_turn>\n"
+            f"<start_of_turn>model\n"
+        )
+    # Qwen / ChatML
+    parts = []
+    if system and system.strip():
+        parts.append(f"<|im_start|>system\n{system}<|im_end|>")
+    parts.append(f"<|im_start|>user\n{user}<|im_end|>")
+    parts.append("<|im_start|>assistant\n")
+    return "\n".join(parts)
+
+
+# ============================================================================
 # Helper Functions (Backward Compatible + New LangChain versions)
 # ============================================================================
 
