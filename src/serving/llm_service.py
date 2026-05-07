@@ -51,12 +51,16 @@ class LlamaCppService:
     
     def _strip_thinking_content(self, text: str) -> str:
         """
-        ✅ IMPROVED: Remove thinking/reasoning content from Qwen model output
+        Remove leading thinking/reasoning content from Qwen model output.
 
-        Qwen models can output thinking in multiple ways:
-        1. <think>...</think> tags
-        2. Thinking paragraphs starting with "Okay", "Let me", "I need to", etc.
-        3. Thinking content appearing ANYWHERE in the response (not just at start)
+        Qwen3 thinking can appear as:
+        1. <think>...</think> blocks (official tags)
+        2. Unclosed <think>... when generation is truncated
+        3. Untagged English thinking at the start, followed by the real answer
+           usually preceded by a marker like "---", "**Trả lời", "Dựa trên", etc.
+
+        Strategy: cut from start of text up to the first answer marker.
+        Never cut from the middle to the end (the previous bug).
 
         Args:
             text: Raw generated text
@@ -66,90 +70,74 @@ class LlamaCppService:
         """
         import re
 
-        # Pattern 1: Remove <think>...</think> blocks
+        original_len = len(text)
+
+        # Step 1: closed <think>...</think> blocks (Qwen3 official format)
         text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
 
-        # Pattern 2: Remove thinking content that appears ANYWHERE in response
-        # Common thinking patterns (case-insensitive):
-        thinking_patterns = [
-            # English thinking patterns
-            r'\n\s*Okay,\s+',               # "Okay," with anything after
-            r'\n\s*Let\s+me\s+',            # "Let me"
-            r'\n\s*I\s+need\s+to\s+',       # "I need to"
-            r'\n\s*First,?\s+I\s+',         # "First, I" or "First I"
-            r'\n\s*Wait,?\s+',              # "Wait," or "Wait"
-            r'\n\s*I\s+should\s+',          # "I should"
-            r'\n\s*Alright,?\s+',           # "Alright," or "Alright"
-            r'\n\s*So,?\s+the\s+user',      # "So, the user" or "So the user"
-            r'\n\s*The\s+user[\'s]?\s+(question|message|asked)',  # "The user's question"
-            r'\n\s*Okay\s+I\s+need\s+to',   # "Okay I need to"
-        ]
-
-        # Find ALL thinking patterns and remove them iteratively
-        # Keep stripping until no more patterns found (handles repeated thinking content)
-        max_iterations = 10  # Prevent infinite loop
-        iteration = 0
-        stripped_count = 0
-
-        # 🔍 DEBUG: Log initial text analysis
-        logger.info(f"🔍 [DEBUG] Text length before stripping: {len(text)} chars")
-        logger.info(f"🔍 [DEBUG] Last 200 chars: ...{text[-200:]}")
-
-        while iteration < max_iterations:
-            earliest_pos = len(text)
-            matched_pattern = None
-            matched_text = None
-
-            for pattern in thinking_patterns:
-                match = re.search(pattern, text, flags=re.IGNORECASE)
-                if match:
-                    pos = match.start()
-                    if pos < earliest_pos:
-                        earliest_pos = pos
-                        matched_pattern = pattern
-                        matched_text = text[pos:pos+50]  # Get 50 chars for inspection
-
-            # 🔍 DEBUG: Log what was found
-            if earliest_pos < len(text):
-                logger.info(f"🔍 [Iteration {iteration + 1}] Found pattern at position {earliest_pos}")
-                logger.info(f"🔍 Pattern: {matched_pattern}")
-                logger.info(f"🔍 Matched text: {repr(matched_text)}")
-                logger.info(f"🔍 Text before match (last 100 chars): {repr(text[max(0, earliest_pos-100):earliest_pos])}")
-
-                text = text[:earliest_pos].strip()
-                stripped_count += 1
-                logger.debug(f"✂️ [Iteration {iteration + 1}] Stripped thinking at position {earliest_pos}")
+        # Step 2: unclosed <think>... — keep only what comes after the last </think>
+        # if present, otherwise drop the <think> tag and continue with marker logic.
+        if re.search(r'<think>', text, flags=re.IGNORECASE):
+            after_close = re.split(r'</think>', text, maxsplit=1, flags=re.IGNORECASE)
+            if len(after_close) == 2:
+                text = after_close[1]
             else:
-                logger.info(f"🔍 [Iteration {iteration + 1}] No more patterns found. Stopping.")
-                break  # No more thinking patterns found
+                text = re.sub(r'<think>', '', text, flags=re.IGNORECASE)
 
-            iteration += 1
-
-        if stripped_count > 0:
-            logger.info(f"✂️ Total: Stripped thinking content {stripped_count} time(s)")
-        else:
-            logger.warning("⚠️ No thinking patterns matched! Text unchanged.")
-
-        # Pattern 3: If text STARTS with thinking-like content (fallback)
-        # Some models might not have newlines before thinking
-        thinking_starts = [
-            'okay, let', 'let me', 'i need to', 'first, i',
-            'wait,', 'i should', 'alright,', 'so, the user'
+        # Step 3: untagged thinking — find the first answer marker and keep
+        # everything from it onward. Markers are Vietnamese-answer cues that
+        # the prompt and the model consistently use.
+        answer_markers = [
+            r'\*\*\s*Tr[ảa]\s*l[ờo]i\s*[:\*]',     # **Trả lời:** or **Trả lời**
+            r'\n\s*---\s*\n\s*\*\*',                # markdown separator + bold heading
+            r'\n\s*###?\s+\*?\*?\s*\d+\.\s+',       # "### 1. ..." or "## 1. ..."
+            r'\n\s*\*\*\s*\d+\.\s+',                # "**1. ..."
+            r'\n\s*\|\s*[^\n|]+\|',                 # markdown table row
+            r'\n\s*Dựa\s+(trên|vào)\s+',
+            r'\n\s*Theo\s+(Điều|quy định|văn bản|Luật)\s+',
+            r'\n\s*Căn\s+cứ\s+',
         ]
-        text_lower = text.lower()
-        for start_pattern in thinking_starts:
-            if text_lower.startswith(start_pattern):
-                # Try to find where actual answer starts (usually after multiple sentences)
-                sentences = text.split('.')
-                # Skip first few thinking sentences, keep rest
-                if len(sentences) > 3:
-                    text = '.'.join(sentences[3:]).strip()
-                    logger.debug(f"✂️ Stripped thinking at start with pattern: {start_pattern}")
-                break
 
-        # Clean up extra whitespace
-        text = re.sub(r'\n{3,}', '\n\n', text)  # Max 2 newlines
-        text = text.strip()
+        first_marker_pos = len(text)
+        matched_marker = None
+        for pattern in answer_markers:
+            m = re.search(pattern, text, flags=re.IGNORECASE)
+            if m and m.start() < first_marker_pos:
+                first_marker_pos = m.start()
+                matched_marker = pattern
+
+        # Detect leading English thinking (typical Qwen3 CoT openers).
+        leading_thinking = re.match(
+            r'^\s*(Okay|Alright|Let\s+me|First[,\s]|I\s+need\s+to|I\s+should|'
+            r'So,?\s+the\s+user|The\s+user|Wait[,\s]|Looking\s+at)\b',
+            text, flags=re.IGNORECASE
+        )
+
+        if matched_marker and (leading_thinking or first_marker_pos > 200):
+            stripped_prefix_len = first_marker_pos
+            text = text[first_marker_pos:].lstrip(' \n\r\t-')
+            logger.info(
+                f"✂️ Stripped leading thinking: {stripped_prefix_len} chars removed "
+                f"(marker: {matched_marker})"
+            )
+        elif leading_thinking and not matched_marker:
+            # Pure English thinking with no Vietnamese answer (model truncated
+            # before reaching the answer phase). Returning the thinking would
+            # show raw CoT in English to the user. Return empty so the caller
+            # falls back to its Vietnamese error message instead.
+            logger.warning(
+                f"⚠️ Pure thinking detected ({len(text)} chars) with no answer marker. "
+                "Returning empty so caller can show fallback message."
+            )
+            return ""
+        else:
+            logger.debug("No thinking content detected.")
+
+        # Cleanup whitespace
+        text = re.sub(r'\n{3,}', '\n\n', text).strip()
+
+        if len(text) != original_len:
+            logger.info(f"_strip_thinking_content: {original_len} → {len(text)} chars")
 
         return text
 
@@ -227,9 +215,16 @@ class LlamaCppService:
                 "max_tokens": max_tokens or self.max_tokens,
                 "temperature": temperature or self.temperature,
                 "top_p": top_p or self.top_p,
-                "echo": False,  # Don't echo the prompt
+                "echo": False,
                 "stop": stop or ["</s>", "<|endoftext|>", "<|im_end|>", "Human:", "User:"],
-                "stream": False
+                "stream": False,
+                # Anti-loop sampling for Qwen3 thinking mode: paragraph-level
+                # repetition (~400 tokens apart) is invisible to the default
+                # 64-token repeat window, so widen it and add a frequency
+                # penalty that targets repeated tokens across the whole output.
+                "repeat_penalty": 1.15,
+                "frequency_penalty": 0.3,
+                "presence_penalty": 0.2,
             }
 
             # Generate response

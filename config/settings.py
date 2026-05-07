@@ -48,10 +48,10 @@ class Settings(BaseSettings):
     # LLM_MODEL_NAME: str = "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
     LLM_MODEL_NAME: str = "Qwen3-8B-Q4_K_M.gguf"
     # LLM_MODEL_URL: str = "https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/resolve/main/Qwen2.5-7B-Instruct-Q4_K_M.gguf"
-    LLM_MAX_TOKENS: int = 1024
+    LLM_MAX_TOKENS: int = 2048
     LLM_TEMPERATURE: float = 0.1
     LLM_TOP_P: float = 0.9
-    LLM_CONTEXT_LENGTH: int = 4096  # Increased to 4096 to handle larger context windows
+    LLM_CONTEXT_LENGTH: int = 8192  # Increased to 4096 to handle larger context windows
 
     # llama.cpp specific settings
     LLAMACPP_N_GPU_LAYERS: int = 0
