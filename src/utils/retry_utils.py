@@ -2,7 +2,6 @@
 ✅ Retry utilities with tenacity for error recovery
 """
 import logging
-from functools import wraps
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -49,23 +48,3 @@ embedding_retry = retry(
     before_sleep=before_sleep_log(logger, logging.WARNING)
 )
 
-def with_fallback(fallback_value):
-    """
-    Decorator that returns a fallback value if all retries fail
-
-    Usage:
-        @with_fallback([])
-        @vector_store_retry
-        def search_similar(...):
-            ...
-    """
-    def decorator(func):
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            try:
-                return func(*args, **kwargs)
-            except Exception as e:
-                logger.error(f"All retries failed for {func.__name__}: {e}")
-                return fallback_value
-        return wrapper
-    return decorator

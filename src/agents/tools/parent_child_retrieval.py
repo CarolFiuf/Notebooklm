@@ -146,7 +146,8 @@ class ParentChildRetrievalTool:
                     "metadata": {
                         **metadata,
                         "chunk_role": child.chunk_role,
-                        "legal_path": child.legal_path,
+                        "structure_path": child.structure_path,
+                        "page_number": child.page_number,
                         "retrieval_method": result.get("retrieval_method"),
                     },
                 }

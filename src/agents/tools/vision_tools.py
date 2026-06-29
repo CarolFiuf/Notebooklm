@@ -77,17 +77,6 @@ class VisionTool:
         """Extract document-like text from an image/PDF using Gemini VLM."""
         return self.analyze_file(file_path=file_path, mode="extract")
 
-    def describe_image(self, image_path: str, question: str = "") -> Dict[str, Any]:
-        """Backward-compatible method name used by older callers."""
-        result = self.analyze_file(file_path=image_path, question=question, mode="qa")
-        return {
-            "caption": result.get("caption"),
-            "text": result.get("text", ""),
-            "used_vision": result.get("used_vision", False),
-            "error": result.get("error"),
-            "layout_json": result.get("layout_json", {}),
-        }
-
     def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
@@ -124,16 +113,16 @@ class VisionTool:
     def _build_prompt(self, question: str, mode: str) -> str:
         if mode == "extract":
             return (
-                "Bạn là Gemini VLM trong hệ thống RAG pháp lý Việt Nam.\n"
+                "Bạn là Gemini VLM trong hệ thống Document Intelligence.\n"
                 "Hãy đọc ảnh hoặc PDF này và trích xuất toàn bộ văn bản nhìn thấy được bằng tiếng Việt.\n"
-                "Giữ nguyên Điều/Khoản/Điểm, số hiệu văn bản, bảng biểu, thứ tự dòng quan trọng.\n"
+                "Giữ nguyên tiêu đề, số/nhãn, bảng biểu, thứ tự dòng quan trọng.\n"
                 "Nếu có bảng, chuyển thành văn bản Markdown dễ nhúng vào RAG.\n"
                 "Không suy đoán nội dung không nhìn thấy."
             )
 
         user_question = question.strip() or "Hãy mô tả và trích xuất thông tin quan trọng trong ảnh/PDF này."
         return (
-            "Bạn là Gemini VLM trong hệ thống RAG pháp lý Việt Nam.\n"
+            "Bạn là Gemini VLM trong hệ thống Document Intelligence.\n"
             "Hãy trả lời bằng tiếng Việt dựa trên nội dung nhìn thấy trong ảnh/PDF.\n"
             "Nếu người dùng hỏi về chữ trong ảnh, hãy trích xuất chính xác văn bản liên quan.\n"
             "Nếu có bảng/biểu đồ/layout, hãy mô tả cấu trúc và dữ liệu quan trọng.\n"

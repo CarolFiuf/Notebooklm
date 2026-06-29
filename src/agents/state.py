@@ -119,7 +119,6 @@ class AgentState(TypedDict, total=False):
     requires_clarification: bool
     clarification_question: str
     normalized_question: str
-    article_refs: List[int]
     requires_retrieval: bool
     requires_image: bool
     requires_metadata: bool

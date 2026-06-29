@@ -1,0 +1,8 @@
+# Dev-only tools. NOT installed in the runtime image.
+# Install for local development:  pip install -r requirements-dev.txt
+-r requirements.txt
+
+jupyter==1.0.0
+ipykernel>=6.29.3,<7
+pytest==7.4.3
+black==23.11.0

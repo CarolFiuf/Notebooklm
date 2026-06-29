@@ -1,18 +1,13 @@
 import logging
 from typing import Dict, Any, List, Optional, Tuple
-from datetime import datetime
 import time
-from functools import lru_cache
 from cachetools import TTLCache
-import hashlib
-import re
 
 from config.settings import settings
-from src.rag.embedding_service import EmbeddingService, LangChainEmbeddingAdapter
+from src.rag.embedding_service import EmbeddingService
 from src.rag.vector_store import QdrantVectorStore
 from src.rag.retrievers.hybrid_retriever import HybridRetriever
-from src.rag.retrievers.semantic_retriever import SemanticRetriever
-from src.serving.llm_service import LlamaCppService  # UPDATED import
+from src.serving.llm_service import LlamaCppService
 from src.serving.prompts.rag_prompts import (
     rag_chat_prompt,
     summary_prompt,
@@ -20,53 +15,31 @@ from src.serving.prompts.rag_prompts import (
     RAG_USER_PROMPT,
     format_chat_prompt,
 )
-from src.serving.prompts.legal_prompts import (
-    legal_qa_prompt,
-    legal_summary_prompt,
-    LEGAL_SYSTEM_PROMPT,
-    LEGAL_USER_PROMPT_TEMPLATE,
-)
 from src.utils.database import get_db_session, Document, Conversation
-from src.utils.models import QueryRequest, QueryResponse, SourceInfo
-from src.utils.exceptions import VectorStoreError, LLMServiceError
 
 logger = logging.getLogger(__name__)
 
 class RAGEngine:
-    """Main Retrieval-Augmented Generation Engine with llama.cpp - Enhanced for Vietnamese Legal Domain"""
+    """Main Retrieval-Augmented Generation Engine with llama.cpp."""
 
-    def __init__(self, use_legal_prompts: bool = True, enable_reranking: bool = True):
+    def __init__(self, enable_reranking: bool = True):
         try:
             logger.info("Initializing RAG Engine components...")
 
             self.embedding_service = EmbeddingService()
-            # Use config-only dimension in VectorStore
             self.vector_store = QdrantVectorStore()
             self.llm_service = LlamaCppService()
 
-            # ✅ Setup LangChain wrapper for semantic search
-            logger.info("Setting up LangChain integration for hybrid search...")
-            embedding_adapter = LangChainEmbeddingAdapter(self.embedding_service)
-            self.vector_store.setup_langchain_wrapper(embedding_adapter)
-
-            # ✅ Initialize Hybrid Retriever with reranking
-            semantic_retriever = SemanticRetriever(
-                embedding_service=self.embedding_service,
-                vector_store=self.vector_store
-            )
+            # Hybrid retriever: Qdrant dense+sparse RRF → rerank
             self.hybrid_retriever = HybridRetriever(
-                semantic_retriever=semantic_retriever,
-                enable_reranking=enable_reranking
+                embedding_service=self.embedding_service,
+                vector_store=self.vector_store,
+                enable_reranking=enable_reranking,
             )
 
             # RAG parameters
             self.default_top_k = settings.TOP_K_RESULTS
-            self.max_context_length = 2500
-            self.min_similarity_score = settings.SEMANTIC_THRESHOLD
             self.enable_reranking = enable_reranking
-
-            # Legal domain configuration
-            self.use_legal_prompts = use_legal_prompts
 
             # ✅ FIX: Add caching to prevent redundant operations
             # Query embedding cache (TTL: 1 hour, max 10000 entries)
@@ -75,7 +48,7 @@ class RAGEngine:
             self._doc_metadata_cache = TTLCache(maxsize=5000, ttl=300)
 
             logger.info("RAG Engine with llama.cpp initialized successfully")
-            logger.info(f"Legal prompts: {use_legal_prompts}, Reranking: {enable_reranking}")
+            logger.info(f"Reranking: {enable_reranking}")
             logger.info(f"Caches: query_embedding(10k,1h), doc_metadata(5k,5m)")
 
         except Exception as e:
@@ -126,15 +99,13 @@ class RAGEngine:
             logger.debug("Building context from retrieved chunks...")
             context, sources = self._build_context_and_sources(search_results)
 
-            # Check context length for llama.cpp
+            # Context usage (for telemetry). Token-budget truncation happens in
+            # _build_context_and_sources and again (defensively) in _generate_answer.
             context_usage = self.llm_service.get_context_window_usage(
                 self._build_full_prompt(question, context)
             )
-
             if context_usage['usage_percentage'] > 90:
                 logger.warning(f"Context window usage high: {context_usage['usage_percentage']:.1f}%")
-                # Truncate context if needed
-                context = context[:self.max_context_length]
 
             # Step 4: Generate response using llama.cpp
             logger.debug("Generating response with llama.cpp...")
@@ -175,89 +146,59 @@ class RAGEngine:
             if should_close_db and db:
                 db.close()
     
-    def _get_cached_query_embedding(self, question: str) -> Any:
-        """
-        ✅ FIX: Get query embedding with caching to prevent redundant encoding
-        """
-        # Create cache key from question
-        cache_key = hashlib.md5(question.encode()).hexdigest()
-
-        # Check cache first
-        if cache_key in self._query_embedding_cache:
-            logger.debug(f"Query embedding cache HIT for: {question[:50]}...")
-            return self._query_embedding_cache[cache_key]
-
-        # Generate embedding
-        logger.debug(f"Query embedding cache MISS - generating for: {question[:50]}...")
-        embedding = self.embedding_service.encode_single_text(question)
-
-        # Store in cache
-        self._query_embedding_cache[cache_key] = embedding
-
-        return embedding
-
-    def _build_full_prompt(self, question: str, context: str, use_legal: bool = None) -> str:
+    def _build_full_prompt(self, question: str, context: str) -> str:
         """Build full prompt for context length estimation using LangChain template"""
-        if use_legal is None:
-            use_legal = self.use_legal_prompts
-
-        if use_legal:
-            return legal_qa_prompt.format(context=context, question=question)
-        else:
-            return rag_chat_prompt.format(context=context, question=question)
+        return rag_chat_prompt.format(context=context, question=question)
     
+    def _context_token_budget(self) -> int:
+        """Tokens available for retrieved context within the model window."""
+        reserve = int(getattr(self.llm_service, "max_tokens", settings.LLM_MAX_TOKENS) or 1024) + 512
+        return max(512, int(self.llm_service.context_length) - reserve)
+
     def _build_context_and_sources(self, search_results: List[Dict[str, Any]]) -> Tuple[str, List[Dict[str, Any]]]:
-        """Build context string and sources list from Qdrant search results"""
+        """Build context (token-budgeted) and sources from retrieval results.
+
+        Prefers parent_content (parent-child small-to-big) when present, else content.
+        """
         context_parts = []
         sources = []
-        current_length = 0
-        
+        budget = self._context_token_budget()
+        used = 0
+
         for i, result in enumerate(search_results):
-            # Create source info
-            source = {
-                'document_id': result['document_id'],
-                'chunk_index': result['chunk_index'],
-                'content': result['content'],
-                'score': result['score'],
-                'metadata': result.get('metadata', {})
-            }
-            sources.append(source)
-            
-            # Add to context (with length limit)
-            chunk_text = result['content']
+            sources.append({
+                'document_id': result.get('document_id'),
+                'chunk_index': result.get('chunk_index'),
+                'content': result.get('content', ''),
+                'score': result.get('score'),
+                'page_number': result.get('page_number'),
+                'structure_path': result.get('structure_path'),
+                'metadata': result.get('metadata', {}),
+            })
+
+            chunk_text = result.get('parent_content') or result.get('content', '')
             source_text = f"[Source {i+1}] {chunk_text}"
-            
-            if current_length + len(source_text) > self.max_context_length:
-                # Truncate if needed
-                remaining_length = self.max_context_length - current_length - 20
-                if remaining_length > 100:  # Only add if meaningful length remains
-                    truncated_text = chunk_text[:remaining_length] + "..."
-                    context_parts.append(f"[Source {i+1}] {truncated_text}")
+            tok = self.llm_service.get_exact_token_count(source_text)
+            if used + tok > budget:
                 break
-            
             context_parts.append(source_text)
-            current_length += len(source_text)
-        
-        context = "\n\n".join(context_parts)
-        return context, sources
+            used += tok
+
+        return "\n\n".join(context_parts), sources
     
-    def _generate_answer(self, question: str, context: str, use_legal: bool = None) -> str:
+    def _generate_answer(self, question: str, context: str) -> str:
         """
         ✅ FIXED: Generate answer with optimized tokenization (tokenize once)
-        Enhanced: Supports legal-specific prompts for Vietnamese legal documents
         """
         try:
-            if use_legal is None:
-                use_legal = self.use_legal_prompts
-
             max_new_tokens = int(getattr(self.llm_service, "max_tokens", settings.LLM_MAX_TOKENS) or 1024)
 
             # ✅ FIX: Tokenize context and question ONCE
             context_tokens = self.llm_service.tokenize(context)
             question_tokens = self.llm_service.tokenize(question)
 
-            # Use appropriate system prompt
-            system_prompt = LEGAL_SYSTEM_PROMPT if use_legal else RAG_SYSTEM_PROMPT
+            # System prompt
+            system_prompt = RAG_SYSTEM_PROMPT
             system_tokens = self.llm_service.tokenize(system_prompt)
 
             # Calculate prompt overhead (system prompt + formatting)
@@ -296,20 +237,11 @@ class RAGEngine:
             # Build final prompt using the model family's native chat template
             # (Gemma <start_of_turn> / Qwen ChatML). LangChain's .format() emits
             # generic "System:\nHuman:" text which the base GGUF doesn't recognise.
-            if use_legal:
-                user_msg = LEGAL_USER_PROMPT_TEMPLATE.format(context=context, question=question)
-                prompt = format_chat_prompt(
-                    system=LEGAL_SYSTEM_PROMPT, user=user_msg,
-                    family=self.llm_service.model_family,
-                )
-                logger.debug("Using legal-specific prompt for Vietnamese legal documents")
-            else:
-                user_msg = RAG_USER_PROMPT.format(context=context, question=question)
-                prompt = format_chat_prompt(
-                    system=RAG_SYSTEM_PROMPT, user=user_msg,
-                    family=self.llm_service.model_family,
-                )
-                logger.debug("Using standard RAG prompt")
+            user_msg = RAG_USER_PROMPT.format(context=context, question=question)
+            prompt = format_chat_prompt(
+                system=RAG_SYSTEM_PROMPT, user=user_msg,
+                family=self.llm_service.model_family,
+            )
 
             # Generate response
             answer = self.llm_service.generate_response(
@@ -318,12 +250,11 @@ class RAGEngine:
                 temperature=0.1
             )
 
-            return answer or "Xin lỗi, tôi không thể tạo câu trả lời." if use_legal else "I apologize, but I couldn't generate a response."
+            return answer or "Xin lỗi, tôi không thể tạo câu trả lời."
 
         except Exception as e:
             logger.error(f"Error generating answer: {e}")
-            error_msg = f"Tôi gặp lỗi khi tạo câu trả lời: {str(e)}" if use_legal else f"I encountered an error while generating the response: {str(e)}"
-            return error_msg
+            return f"Tôi gặp lỗi khi tạo câu trả lời: {str(e)}"
     
     def _enhance_sources_with_metadata(
         self,
@@ -465,31 +396,22 @@ class RAGEngine:
             'error': error_message
         }
     
-    def get_document_summary(self, document_id: int, max_chunks: int = 8,
-                            use_legal: bool = None) -> str:
-        """
-        Generate summary for a specific document using llama.cpp
-        Enhanced: Supports legal-specific summary for Vietnamese legal documents
-        """
+    def get_document_summary(self, document_id: int, max_chunks: int = 8) -> str:
+        """Generate summary for a specific document using llama.cpp."""
         try:
-            if use_legal is None:
-                use_legal = self.use_legal_prompts
-
-            logger.info(f"Generating {'legal' if use_legal else 'standard'} summary for document {document_id}")
+            logger.info(f"Generating summary for document {document_id}")
 
             # Get document chunks with highest scores using a generic query
             summary_query = "main points key information overview summary"
-            query_embedding = self.embedding_service.encode_single_text(summary_query)
-
-            search_results = self.vector_store.search_similar(
-                query_embedding=query_embedding,
+            search_results = self.hybrid_retriever.search(
+                query=summary_query,
                 top_k=max_chunks,
                 document_ids=[document_id],
-                min_score=0.0
+                use_reranking=False,
             )
 
             if not search_results:
-                return "Không có nội dung để tóm tắt." if use_legal else "No content available for summary."
+                return "Không có nội dung để tóm tắt."
 
             # Combine content from chunks
             content_parts = [result['content'] for result in search_results]
@@ -499,21 +421,14 @@ class RAGEngine:
             if len(combined_content) > 3000:
                 combined_content = combined_content[:3000] + "..."
 
-            # Generate summary using appropriate LangChain template
-            if use_legal:
-                summary_prompt_text = legal_summary_prompt.format(content=combined_content)
-            else:
-                summary_prompt_text = summary_prompt.format(content=combined_content)
+            summary_prompt_text = summary_prompt.format(content=combined_content)
 
             # Check context usage
             usage = self.llm_service.get_context_window_usage(summary_prompt_text, max_tokens=512)
             if usage['remaining_tokens'] < 0:
                 # Truncate content further
                 combined_content = combined_content[:2000] + "..."
-                if use_legal:
-                    summary_prompt_text = legal_summary_prompt.format(content=combined_content)
-                else:
-                    summary_prompt_text = summary_prompt.format(content=combined_content)
+                summary_prompt_text = summary_prompt.format(content=combined_content)
 
             summary = self.llm_service.generate_response(
                 prompt=summary_prompt_text,
@@ -521,12 +436,11 @@ class RAGEngine:
                 temperature=0.1
             )
 
-            return summary or ("Không thể tạo tóm tắt." if use_legal else "Unable to generate summary.")
+            return summary or "Không thể tạo tóm tắt."
 
         except Exception as e:
             logger.error(f"Error generating document summary: {e}")
-            error_msg = f"Lỗi khi tạo tóm tắt: {str(e)}" if use_legal else f"Error generating summary: {str(e)}"
-            return error_msg
+            return f"Lỗi khi tạo tóm tắt: {str(e)}"
     
     def get_conversation_history(
         self,

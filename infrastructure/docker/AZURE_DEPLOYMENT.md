@@ -25,7 +25,7 @@ sudo chown -R "$USER":"$USER" /mnt/notebooklm
 Place the llama.cpp model here:
 
 ```text
-/mnt/notebooklm/models/gemma-4-26b-a4b-it-Q4_K_M.gguf
+/mnt/notebooklm/models/gemma-4-26b-a4b-it-UD-Q4_K_M.gguf
 ```
 
 Create the VM environment file:

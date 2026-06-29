@@ -1,40 +1,36 @@
 # Core dependencies
-streamlit==1.39.0
+# Single-env install with MinerU 3.4.0. Heavy ML anchors are PINNED to MinerU 3.4.0's
+# declared ranges so the resolver doesn't explore a huge graph (avoids pip
+# "resolution-too-deep"). Do NOT loosen these without checking MinerU's requires_dist.
+streamlit>=1.41,<2          # >=1.41 allows pillow>=11 (MinerU needs pillow>=11)
 fastapi>=0.115.0
-uvicorn==0.24.0
+uvicorn>=0.24.0
 
-# LLM & AI
+# LLM & AI  — versions aligned to MinerU 3.4.0 (torch>=2.6,<3 ; transformers>=4.57.3,<5)
 # vllm==0.2.7
-torch==2.3.1
-sentence-transformers
-transformers
+torch>=2.6.0,<3
+transformers>=4.57.3,<5
+sentence-transformers>=3.1,<6  # reranker (bge-reranker-v2-m3 CrossEncoder)
+FlagEmbedding>=1.2.0,<2  # BGE-M3 embedding (dense + sparse) — one-way-door choice
 
 # RAG & Vector DB
-llama-cpp-python>=0.3.16
-langchain>=0.1.0
-langchain-community>=0.0.38
-langchain-qdrant>=0.1.0  # LangChain Qdrant integration
-langchain-openai>=0.0.5  # For RAGAS with OpenAI-compatible APIs (FPT Cloud, etc.)
-langgraph>=0.2.60
-langgraph-checkpoint-postgres>=2.0.0
-# pymilvus==2.3.4
-qdrant-client
-tenacity>=8.2.0  # Retry logic for error recovery
+llama-cpp-python>=0.3.16,<0.4
+langchain-core>=0.2.43,<1.0  # PromptTemplate/ChatPromptTemplate in serving/prompts
+langgraph>=0.2.60,<0.5
+langgraph-checkpoint-postgres>=2.0.0,<3
+qdrant-client>=1.12,<2  # dense + sparse named vectors, native RRF hybrid
+tenacity>=8.2.0,<9  # Retry logic for error recovery
 
-# Reranking - Cross-encoder for better retrieval
-rank-bm25
-
-# Evaluation - RAG evaluation metrics
-ragas>=0.1.0  # RAG Assessment framework
-datasets  # For evaluation dataset management
+# Evaluation deps (ragas, datasets, langchain-openai) → requirements-eval.txt (not in image)
 
 # Document processing
-pymupdf==1.23.8
-pdfplumber==0.10.3
-google-genai>=1.0.0
-Pillow>=10.3.0
-python-docx>=1.0.0  # Word document processing (.docx)
-docx2txt>=0.8  # Word document fallback (.doc and .docx)
+# MinerU: unified parser, invoked via the `mineru` CLI (subprocess).
+# PINNED to exact 3.4.0 (a bare ">=" makes pip explore every 2.0→3.4 release tree).
+# Use the [pipeline] extra (CPU OCR/layout), NOT [all] — [all] pulls vllm (GPU, huge,
+# torch-pinned) on Linux. For GPU vlm backend add: mineru[vlm]==3.4.0
+mineru[pipeline]==3.4.0
+google-genai>=1.0.0,<2  # Gemini VLM — agent image-QA only (no longer used for ingest OCR)
+Pillow>=11.0.0  # MinerU requires pillow>=11
 
 # Database
 psycopg2-binary==2.9.7
@@ -47,22 +43,18 @@ pydantic>=2.11.7,<3.0
 python-multipart==0.0.6
 python-dotenv==1.0.0
 requests>=2.32.2
-beautifulsoup4==4.12.2
-numpy
-pandas==2.1.4
+beautifulsoup4==4.13.5
+numpy>=1.26,<3              # MinerU needs >=1.21.6; bounded to cut resolver candidates
+pandas>=2.1
 uuid==1.30
-tqdm
+tqdm>=4.66,<5
 cachetools>=5.3.0  # TTL cache for embeddings and queries
 sortedcontainers>=2.4.0  # Optimized sorted data structures for diversity filtering
 
-# Development
-jupyter==1.0.0
-ipykernel>=6.29.3,<7
-pytest==7.4.3
-black==23.11.0
+# Dev tools (jupyter, ipykernel, pytest, black) → requirements-dev.txt (not in image)
 
-# packaging>=24.2
-pydantic-settings
-chardet
-aiofiles  
-httpx    
+pydantic-settings>=2.0,<3
+aiofiles>=23,<25
+httpx>=0.27,<1
+eval_type_backport>=0.4.0
+rapidfuzz>=3.13.0

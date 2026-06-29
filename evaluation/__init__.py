@@ -1,9 +1,7 @@
 """
-Evaluation package for Vietnamese Legal RAG System
+Evaluation package for the Document Intelligence RAG System
 
-Provides comprehensive evaluation framework combining:
-- RAGAS metrics for general RAG evaluation
-- Custom legal-specific metrics for article citation accuracy
+Provides a RAGAS-based evaluation framework for RAG quality.
 
 Usage:
     # Import and use evaluation functions
@@ -13,15 +11,6 @@ Usage:
     python -m evaluation.evaluate_rag --help
 """
 
-from .legal_metrics import (
-    extract_article_numbers,
-    calculate_article_citation_accuracy,
-    calculate_article_precision,
-    calculate_article_recall,
-    evaluate_legal_metrics,
-    print_legal_metrics_report
-)
-
 from .evaluate_rag import (
     create_evaluation_dataset,
     run_rag_evaluation,
@@ -29,18 +18,10 @@ from .evaluate_rag import (
     print_evaluation_report,
     load_test_dataset,
     validate_test_cases,
-    LEGAL_TEST_CASES
+    DEFAULT_TEST_CASES,
 )
 
 __all__ = [
-    # Legal metrics
-    'extract_article_numbers',
-    'calculate_article_citation_accuracy',
-    'calculate_article_precision',
-    'calculate_article_recall',
-    'evaluate_legal_metrics',
-    'print_legal_metrics_report',
-
     # RAGAS evaluation
     'create_evaluation_dataset',
     'run_rag_evaluation',
@@ -48,7 +29,7 @@ __all__ = [
     'print_evaluation_report',
     'load_test_dataset',
     'validate_test_cases',
-    'LEGAL_TEST_CASES'
+    'DEFAULT_TEST_CASES',
 ]
 
 __version__ = '1.0.0'

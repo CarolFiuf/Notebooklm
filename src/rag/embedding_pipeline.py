@@ -4,8 +4,7 @@ from datetime import datetime
 
 from .embedding_service import EmbeddingService
 from src.rag.vector_store import QdrantVectorStore
-from src.utils.database import get_db_session, DocumentChunk 
-from src.utils.exceptions import EmbeddingGenerationError, VectorStoreError
+from src.utils.database import get_db_session, DocumentChunk
 
 logger = logging.getLogger(__name__)
 
@@ -39,24 +38,24 @@ class EmbeddingPipeline:
             
             logger.info(f"Generating embeddings for {len(texts)} chunks")
 
-            # Generate embeddings in batches with progress reporting
-            embeddings = self._generate_embeddings_with_progress(texts)
-            
-            # Insert into vector store
+            # Generate dense + sparse embeddings in batches with progress reporting
+            dense, sparse = self._generate_embeddings_with_progress(texts)
+
+            # Insert into vector store (named vectors: dense + sparse)
             embedding_ids = self.vector_store.insert_embeddings(
-                document_id, chunks_data, embeddings
+                document_id, chunks_data, dense, sparse
             )
-            
+
             # Update database with embedding IDs (align by chunk_index of filtered chunks)
             self._update_chunk_embedding_ids(document_id, embedding_ids, chunks_data)
-            
+
             processing_time = (datetime.now() - start_time).total_seconds()
-            
+
             result = {
                 'document_id': document_id,
                 'total_chunks': len(chunks_data),
                 'embedding_ids': embedding_ids,
-                'embedding_dimension': embeddings.shape[1],
+                'embedding_dimension': int(dense.shape[1]) if dense.size else 0,
                 'processing_time_seconds': processing_time,
                 'success': True
             }
@@ -72,58 +71,36 @@ class EmbeddingPipeline:
                 'error': str(e)
             }
     
-    def _generate_embeddings_with_progress(self, texts: List[str], batch_size: int = 500):
+    def _generate_embeddings_with_progress(self, texts: List[str], batch_size: int = 64):
         """
-        Generate embeddings in batches with progress reporting
-
-        Args:
-            texts: List of texts to encode
-            batch_size: Number of texts to process per batch (default: 500)
+        Generate dense + sparse embeddings in batches with progress reporting.
 
         Returns:
-            numpy array of embeddings
+            (dense: np.ndarray[n, dim], sparse: List[Dict[int, float]])
         """
         import numpy as np
 
         total_batches = (len(texts) + batch_size - 1) // batch_size
-        all_embeddings = []
+        dense_parts = []
+        sparse_all: List[Dict[int, float]] = []
 
         logger.info(f"Processing {len(texts)} texts in {total_batches} batches of {batch_size}")
 
         for i in range(0, len(texts), batch_size):
             batch_num = i // batch_size + 1
             batch_texts = texts[i:i + batch_size]
-
-            logger.info(f"Processing batch {batch_num}/{total_batches} ({len(batch_texts)} texts)...")
             batch_start = datetime.now()
 
-            # Generate embeddings for this batch
-            # 🔧 FIX: Reduce batch_size from 32 to 1 to prevent OOM with large chunks
-            batch_embeddings = self.embedding_service.encode_texts(
-                batch_texts,
-                batch_size=1,  # MUST be 1: batch_size=2/3 works but batch_size=4+ with 14KB+ chunks causes OOM
-                show_progress=False,  # Disable progress bar, we handle it
-                normalize=True
-            )
-
-            all_embeddings.append(batch_embeddings)
+            out = self.embedding_service.encode_texts(batch_texts, batch_size=batch_size)
+            dense_parts.append(out["dense"])
+            sparse_all.extend(out["sparse"])
 
             batch_time = (datetime.now() - batch_start).total_seconds()
-            texts_per_sec = len(batch_texts) / batch_time if batch_time > 0 else 0
-            remaining_texts = len(texts) - (i + len(batch_texts))
-            eta_seconds = remaining_texts / texts_per_sec if texts_per_sec > 0 else 0
+            logger.info(f"Batch {batch_num}/{total_batches} done in {batch_time:.2f}s")
 
-            logger.info(
-                f"Batch {batch_num}/{total_batches} completed in {batch_time:.2f}s "
-                f"({texts_per_sec:.1f} texts/sec). "
-                f"Remaining: {remaining_texts} texts, ETA: {eta_seconds/60:.1f} min"
-            )
-
-        # Concatenate all embeddings
-        final_embeddings = np.vstack(all_embeddings)
-        logger.info(f"Total embeddings generated: {final_embeddings.shape}")
-
-        return final_embeddings
+        dense = np.vstack(dense_parts) if dense_parts else np.zeros((0, 0), dtype=np.float32)
+        logger.info(f"Total embeddings: dense={dense.shape}, sparse={len(sparse_all)}")
+        return dense, sparse_all
 
     def _get_document_chunks(self, document_id: int) -> Tuple[List[Dict[str, Any]], List[str]]:
         """Get document chunks and texts from database, filtering out empty content"""
@@ -138,7 +115,7 @@ class EmbeddingPipeline:
             skipped = 0
             
             for chunk in chunks:
-                if getattr(chunk, "chunk_role", "legacy") == "parent":
+                if getattr(chunk, "chunk_role", "text") == "parent":
                     skipped += 1
                     continue
 
@@ -148,15 +125,19 @@ class EmbeddingPipeline:
                     continue
                 metadata = dict(chunk.chunk_metadata or {})
                 metadata.setdefault("parent_chunk_id", getattr(chunk, "parent_chunk_id", None))
-                metadata.setdefault("chunk_role", getattr(chunk, "chunk_role", "legacy"))
-                metadata.setdefault("legal_path", getattr(chunk, "legal_path", None))
+                metadata.setdefault("chunk_role", getattr(chunk, "chunk_role", "text"))
+                metadata.setdefault("modality", getattr(chunk, "modality", "text"))
+                metadata.setdefault("structure_path", getattr(chunk, "structure_path", None))
+                metadata.setdefault("page_number", getattr(chunk, "page_number", None))
                 metadata.setdefault("content_hash", getattr(chunk, "content_hash", None))
                 chunks_data.append({
                     'chunk_index': chunk.chunk_index,
                     'content': content,
                     'parent_chunk_id': getattr(chunk, "parent_chunk_id", None),
-                    'chunk_role': getattr(chunk, "chunk_role", "legacy"),
-                    'legal_path': getattr(chunk, "legal_path", None),
+                    'chunk_role': getattr(chunk, "chunk_role", "text"),
+                    'modality': getattr(chunk, "modality", "text"),
+                    'structure_path': getattr(chunk, "structure_path", None),
+                    'page_number': getattr(chunk, "page_number", None),
                     'content_hash': getattr(chunk, "content_hash", None),
                     'metadata': metadata
                 })

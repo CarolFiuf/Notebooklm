@@ -47,17 +47,16 @@ class RAGAnswerTool:
     def __init__(self, rag_engine: Any):
         self.rag_engine = rag_engine
 
-    def answer_with_context(self, question: str, context: str, route: str = "legal_qa") -> str:
+    def answer_with_context(self, question: str, context: str, route: str = "doc_qa") -> str:
         if not context.strip():
             return "Tôi chưa tìm thấy đủ thông tin trong nguồn đã chọn để trả lời câu hỏi này."
 
         with llm_semaphore:
-            use_legal = route in {"legal_qa", "citation", "procedure", "summarize", "compare", "image_qa"}
-            return self.rag_engine._generate_answer(question, context, use_legal=use_legal)
+            return self.rag_engine._generate_answer(question, context)
 
     def direct_chat(self, question: str) -> str:
         system_prompt = (
-            "Bạn là trợ lý AI chuyên về pháp luật Việt Nam. "
+            "Bạn là trợ lý AI hỗ trợ hiểu và khai thác tài liệu. "
             "Trả lời ngắn gọn, rõ ràng bằng tiếng Việt."
         )
         from src.serving.prompts.rag_prompts import format_chat_prompt

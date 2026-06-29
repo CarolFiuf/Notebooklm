@@ -236,8 +236,6 @@ class AgentGraph:
                 plan["intent"] = route_hint
 
             route = plan.get("intent") or "normal_chat"
-            legal_refs = plan.get("legal_refs") or {}
-            article_refs = legal_refs.get("articles") or []
             requires_image = bool(plan.get("needs_image")) or has_images or route in {"image_extract", "image_qa"}
             requires_retrieval = bool(plan.get("needs_retrieval"))
             requires_metadata = bool(plan.get("needs_metadata")) or bool(state.get("document_ids"))
@@ -252,7 +250,6 @@ class AgentGraph:
                 "route": route,
                 "normalized_question": plan.get("normalized_question") or state.get("question") or "",
                 "sub_queries": plan.get("sub_queries") or [],
-                "article_refs": article_refs,
                 "requires_retrieval": requires_retrieval,
                 "requires_image": requires_image,
                 "requires_metadata": requires_metadata,
@@ -281,7 +278,6 @@ class AgentGraph:
                         "intent": routed.get("route"),
                         "normalized_question": planned.get("normalized_question") or state.get("question") or "",
                         "sub_queries": [planned.get("normalized_question") or state.get("question") or ""],
-                        "legal_refs": {"articles": planned.get("article_refs") or [], "clauses": [], "points": []},
                         "rationale": "planner_exception_fallback",
                     },
                     "errors": [str(exc)],
@@ -388,12 +384,8 @@ class AgentGraph:
             route = "summarize"
         elif self._contains_any(question, ["so sánh", "compare", "khác nhau", "giống nhau"]):
             route = "compare"
-        elif self._contains_any(question, ["trích dẫn", "citation", "dẫn chiếu"]):
-            route = "citation"
-        elif self._contains_any(question, ["thủ tục", "procedure", "quy trình"]):
-            route = "procedure"
-        elif has_docs or self._contains_any(question, ["điều", "khoản", "luật", "nghị định", "thông tư"]):
-            route = "legal_qa"
+        elif has_docs:
+            route = "doc_qa"
         else:
             route = "normal_chat"
 
@@ -417,53 +409,18 @@ class AgentGraph:
     def query_planner(self, state: AgentState) -> Dict[str, Any]:
         start = time.time()
         question = state.get("question") or ""
-        article_refs = [int(match) for match in re.findall(r"\bđiều\s+(\d+)", question, flags=re.IGNORECASE)]
         normalized = re.sub(r"\s+", " ", question).strip()
         return {
             "normalized_question": normalized,
-            "article_refs": article_refs,
             "timings": {"query_planner_ms": (time.time() - start) * 1000},
             "trace": [
                 trace_event(
                     "query_planner",
                     "query_planned",
-                    article_refs=article_refs,
                     top_k=state.get("top_k", 5),
                 )
             ],
         }
-
-    def retrieval_agent(self, state: AgentState) -> Dict[str, Any]:
-        start = time.time()
-        if not state.get("requires_retrieval"):
-            return {
-                "retrieval_context": "",
-                "retrieval_sources": [],
-                "timings": {"retrieval_agent_ms": (time.time() - start) * 1000},
-                "trace": [trace_event("retrieval_agent", "skipped")],
-            }
-
-        try:
-            context, sources = self.retrieval_tool.retrieve(
-                question=state.get("normalized_question") or state.get("question") or "",
-                document_ids=state.get("document_ids") or None,
-                top_k=int(state.get("top_k", 5)),
-            )
-            return {
-                "retrieval_context": context,
-                "retrieval_sources": sources,
-                "timings": {"retrieval_agent_ms": (time.time() - start) * 1000},
-                "trace": [trace_event("retrieval_agent", "retrieved", source_count=len(sources))],
-            }
-        except Exception as exc:
-            logger.error("retrieval_agent failed: %s", exc)
-            return {
-                "retrieval_context": "",
-                "retrieval_sources": [],
-                "errors": [str(exc)],
-                "timings": {"retrieval_agent_ms": (time.time() - start) * 1000},
-                "trace": [trace_event("retrieval_agent", "failed", error=str(exc))],
-            }
 
     def image_agent(self, state: AgentState) -> Dict[str, Any]:
         start = time.time()
@@ -738,73 +695,9 @@ class AgentGraph:
         if "no_evidence_sources" in (verification.get("issues") or []) and int(settings.AGENT_MAX_VERIFY_LOOPS) > 0:
             update["answer"] = (
                 "Tôi chưa tìm thấy đủ nguồn trong tài liệu hoặc ảnh đã cung cấp để trả lời chắc chắn. "
-                "Vui lòng chọn thêm tài liệu, tải ảnh rõ hơn, hoặc hỏi hẹp hơn theo Điều/Khoản cụ thể."
+                "Vui lòng chọn thêm tài liệu, tải ảnh rõ hơn, hoặc hỏi hẹp hơn vào nội dung cụ thể."
             )
             update["trace"].append(trace_event("citation_verifier", "answer_revised_due_to_missing_evidence"))
-        return update
-
-    def answer_agent(self, state: AgentState) -> Dict[str, Any]:
-        start = time.time()
-        question = state.get("normalized_question") or state.get("question") or ""
-        route = state.get("route") or "normal_chat"
-        context = state.get("evidence_context") or ""
-
-        try:
-            if route == "image_extract":
-                answer = self._format_image_extraction_answer(state.get("image_artifacts") or [])
-            elif route == "normal_chat" and not context:
-                answer = self.answer_tool.direct_chat(question)
-            else:
-                answer = self.answer_tool.answer_with_context(question, context, route=route)
-
-            return {
-                "answer": answer,
-                "timings": {"answer_agent_ms": (time.time() - start) * 1000},
-                "trace": [trace_event("answer_agent", "answer_generated")],
-            }
-        except Exception as exc:
-            logger.error("answer_agent failed: %s", exc)
-            return {
-                "answer": f"Tôi gặp lỗi khi tạo câu trả lời: {exc}",
-                "errors": [str(exc)],
-                "timings": {"answer_agent_ms": (time.time() - start) * 1000},
-                "trace": [trace_event("answer_agent", "failed", error=str(exc))],
-            }
-
-    def verifier_agent(self, state: AgentState) -> Dict[str, Any]:
-        start = time.time()
-        route = state.get("route") or "normal_chat"
-        answer = state.get("answer") or ""
-        sources = state.get("evidence_sources") or []
-        issues: List[str] = []
-
-        if not answer.strip():
-            issues.append("empty_answer")
-        if route not in {"normal_chat"} and not sources:
-            issues.append("no_evidence_sources")
-        if route in {"legal_qa", "citation", "procedure", "compare", "summarize"} and sources:
-            if not self._contains_any(answer.lower(), ["điều", "luật", "theo", "văn bản", "nguồn", "quy định"]):
-                issues.append("weak_legal_grounding_markers")
-
-        result = VerificationResult(
-            grounded=not issues,
-            needs_revision=bool(issues),
-            confidence=0.55 if issues else 0.9,
-            issues=issues,
-        )
-
-        update = {
-            "verification": result.model_dump(),
-            "timings": {"verifier_agent_ms": (time.time() - start) * 1000},
-            "trace": [trace_event("verifier_agent", "verified", issues=issues)],
-        }
-        if "no_evidence_sources" in issues and int(settings.AGENT_MAX_VERIFY_LOOPS) > 0:
-            update["answer"] = (
-                "Tôi chưa tìm thấy đủ nguồn trong tài liệu hoặc ảnh đã cung cấp để trả lời chắc chắn. "
-                "Vui lòng chọn thêm tài liệu, tải ảnh rõ hơn, hoặc hỏi hẹp hơn theo Điều/Khoản cụ thể."
-            )
-            update["trace"].append(trace_event("verifier_agent", "answer_revised_due_to_missing_evidence"))
-
         return update
 
     def finalizer(self, state: AgentState) -> Dict[str, Any]:

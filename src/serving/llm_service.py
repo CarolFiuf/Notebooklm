@@ -2,7 +2,6 @@ import logging
 from typing import List, Dict, Any, Optional
 import os
 from datetime import datetime
-from pathlib import Path
 import threading
 
 from llama_cpp import Llama
@@ -81,6 +80,18 @@ class LlamaCppService:
 
         original_len = len(text)
 
+        # Step 0: Harmony-format channel tags emitted by some Gemma/gpt-oss variants:
+        # "<|channel>thought\n<channel|>...real answer..."
+        # Strip the thought channel and keep content after the closing <channel|>.
+        text = re.sub(
+            r'<\|channel\|?>\s*(thought|analysis|reasoning)\s*[\n\r]*'
+            r'.*?(?:<channel\|?>|<\|channel\|?>\s*(final|response|answer)\s*[\n\r]*)',
+            '', text, flags=re.DOTALL | re.IGNORECASE
+        )
+        # Catch any leftover orphan channel tags
+        text = re.sub(r'<\|?channel\|?>\s*(thought|analysis|reasoning|final|response|answer)?\s*',
+                      '', text, flags=re.IGNORECASE)
+
         # Step 1: closed <think>...</think> blocks (Qwen3 official format)
         text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
 
@@ -103,7 +114,7 @@ class LlamaCppService:
             r'\n\s*\*\*\s*\d+\.\s+',                # "**1. ..."
             r'\n\s*\|\s*[^\n|]+\|',                 # markdown table row
             r'\n\s*Dựa\s+(trên|vào)\s+',
-            r'\n\s*Theo\s+(Điều|quy định|văn bản|Luật)\s+',
+            r'\n\s*Theo\s+(quy định|tài liệu|văn bản)\s+',
             r'\n\s*Căn\s+cứ\s+',
         ]
 
@@ -246,10 +257,10 @@ class LlamaCppService:
                 logger.info(generated_text)
                 logger.info("=" * 80)
 
-                # Qwen3 emits <think>...</think> reasoning blocks. Gemma-it does
-                # not, so skip the stripper to avoid cutting legitimate output.
-                if self.model_family != "gemma":
-                    generated_text = self._strip_thinking_content(generated_text)
+                # Always strip: Qwen3 emits <think>...</think>; some Gemma variants
+                # emit Harmony-style <|channel>thought<channel|>. Stripper is a no-op
+                # if no markers found.
+                generated_text = self._strip_thinking_content(generated_text)
 
                 # 🔍 DEBUG: Log cleaned output after stripping
                 logger.info("[CLEANED OUTPUT - AFTER STRIPPING]")
@@ -266,76 +277,6 @@ class LlamaCppService:
         except Exception as e:
             logger.error(f"Error generating response: {e}")
             raise LLMServiceError(f"Response generation failed: {e}")
-    
-    def generate_batch(
-        self,
-        prompts: List[str],
-        max_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None
-    ) -> List[str]:
-        """Generate responses for multiple prompts (sequential for llama.cpp)"""
-        try:
-            if not prompts:
-                return []
-            
-            responses = []
-            for prompt in prompts:
-                response = self.generate_response(
-                    prompt=prompt,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p
-                )
-                responses.append(response)
-            
-            return responses
-            
-        except Exception as e:
-            logger.error(f"Error generating batch responses: {e}")
-            raise LLMServiceError(f"Batch generation failed: {e}")
-    
-    @llm_retry  # ✅ Retry on transient failures
-    def generate_stream(
-        self,
-        prompt: str,
-        max_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-        top_p: Optional[float] = None,
-        stop: Optional[List[str]] = None
-    ):
-        """
-        Generate streaming response (generator) with automatic retry.
-
-        Note:
-            This method automatically retries up to 5 times with exponential backoff
-            (4-30 seconds) on transient failures.
-        """
-        try:
-            if not self.llm:
-                raise LLMServiceError("LLM not initialized")
-
-            generation_kwargs = {
-                "prompt": prompt,
-                "max_tokens": max_tokens or self.max_tokens,
-                "temperature": temperature or self.temperature,
-                "top_p": top_p or self.top_p,
-                "echo": False,
-                "stop": stop or self._default_stop_tokens(),
-                "stream": True
-            }
-
-            # Generate streaming response
-            with self._lock:
-                for chunk in self.llm(**generation_kwargs):
-                    if chunk and "choices" in chunk and len(chunk["choices"]) > 0:
-                        token = chunk["choices"][0].get("text", "")
-                        if token:
-                            yield token
-
-        except Exception as e:
-            logger.error(f"Error generating streaming response: {e}")
-            raise LLMServiceError(f"Streaming generation failed: {e}")
     
     def get_model_info(self) -> Dict[str, Any]:
         """Get model information"""
@@ -444,56 +385,6 @@ class LlamaCppService:
             # Fallback to estimation
             return len(text) // 4
 
-    def estimate_tokens(self, text: str) -> int:
-        """
-        Rough token count estimation (for backward compatibility)
-
-        Note: Use get_exact_token_count() for accurate counting
-        """
-        # Simple estimation: ~4 characters per token for most languages
-        return len(text) // 4
-
-    def smart_truncate_to_tokens(
-        self,
-        text: str,
-        max_tokens: int,
-        from_end: bool = True
-    ) -> str:
-        """
-        Truncate text to exact token count
-
-        Args:
-            text: Text to truncate
-            max_tokens: Maximum number of tokens
-            from_end: If True, keep beginning; if False, keep end
-
-        Returns:
-            Truncated text with exactly max_tokens or less
-        """
-        try:
-            tokens = self.tokenize(text)
-
-            if len(tokens) <= max_tokens:
-                return text
-
-            if from_end:
-                # Keep beginning
-                truncated_tokens = tokens[:max_tokens]
-            else:
-                # Keep end
-                truncated_tokens = tokens[-max_tokens:]
-
-            return self.detokenize(truncated_tokens)
-
-        except Exception as e:
-            logger.error(f"Error truncating text: {e}")
-            # Fallback to character-based truncation
-            char_limit = max_tokens * 4
-            if from_end:
-                return text[:char_limit]
-            else:
-                return text[-char_limit:]
-    
     def get_context_window_usage(self, prompt: str, max_tokens: int = None) -> Dict[str, Any]:
         """
         Calculate context window usage with exact token counting

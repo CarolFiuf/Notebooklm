@@ -138,7 +138,7 @@ services:
       context: ../..
       dockerfile: infrastructure/docker/Dockerfile
       args:
-        - PYTHON_VERSION=3.9
+        - PYTHON_VERSION=3.12
     container_name: notebooklm-app
     restart: unless-stopped
     environment:
@@ -155,7 +155,7 @@ services:
       - REDIS_PORT=6379
       - MODELS_DIR=/app/data/models
       - LLM_MODEL_PATH=${LLM_MODEL_PATH:-}
-      - LLM_MODEL_NAME=${LLM_MODEL_NAME:-gemma-4-26b-a4b-it-Q4_K_M.gguf}
+      - LLM_MODEL_NAME=${LLM_MODEL_NAME:-gemma-4-26b-a4b-it-UD-Q4_K_M.gguf}
       - LLM_MODEL_FAMILY=${LLM_MODEL_FAMILY:-gemma}
       - LLM_MAX_TOKENS=${LLM_MAX_TOKENS:-2048}
       - LLM_TEMPERATURE=${LLM_TEMPERATURE:-0.1}
@@ -165,16 +165,24 @@ services:
       - LLAMACPP_N_BATCH=${LLAMACPP_N_BATCH:-64}
       - LLAMACPP_N_THREADS=${LLAMACPP_N_THREADS:-4}
       - LLAMACPP_VERBOSE=${LLAMACPP_VERBOSE:-false}
-      - EMBEDDING_MODEL_NAME=${EMBEDDING_MODEL_NAME:-Qwen/Qwen3-Embedding-0.6B}
+      - EMBEDDING_MODEL_NAME=${EMBEDDING_MODEL_NAME:-BAAI/bge-m3}
       - EMBEDDING_DIMENSION=${EMBEDDING_DIMENSION:-1024}
       - RERANKER_MODEL_NAME=${RERANKER_MODEL_NAME:-BAAI/bge-reranker-v2-m3}
       - ENABLE_RERANKING=${ENABLE_RERANKING:-true}
       - SEMANTIC_THRESHOLD=${SEMANTIC_THRESHOLD:-0.3}
       - TOP_K_RESULTS=${TOP_K_RESULTS:-10}
-      - SEMANTIC_WEIGHT=${SEMANTIC_WEIGHT:-0.7}
-      - BM25_WEIGHT=${BM25_WEIGHT:-0.3}
-      - CHUNK_SIZE=${CHUNK_SIZE:-20000}
-      - CHUNK_OVERLAP=${CHUNK_OVERLAP:-200}
+      # Structure-aware parent-child chunking (tokens)
+      - CHUNK_CHILD_TOKENS=${CHUNK_CHILD_TOKENS:-320}
+      - CHUNK_PARENT_TOKENS=${CHUNK_PARENT_TOKENS:-1024}
+      - CHUNK_OVERLAP_TOKENS=${CHUNK_OVERLAP_TOKENS:-64}
+      # MinerU parsing backend (pipeline=CPU, vlm/hybrid=GPU)
+      - MINERU_BACKEND=${MINERU_BACKEND:-pipeline}
+      - MINERU_DEVICE=${MINERU_DEVICE:-cpu}
+      - MINERU_LANG=${MINERU_LANG:-}
+      # Contextual Retrieval (off by default; ingest LLM cost)
+      - CONTEXTUAL_RETRIEVAL=${CONTEXTUAL_RETRIEVAL:-false}
+      - CONTEXTUAL_CONTEXT_MAX_TOKENS=${CONTEXTUAL_CONTEXT_MAX_TOKENS:-96}
+      - HF_HOME=/app/data/hf_cache
       - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-100}
       - AGENT_ORCHESTRATOR=${AGENT_ORCHESTRATOR:-langgraph}
       - AGENT_EXECUTION_MODE=${AGENT_EXECUTION_MODE:-max_parallel}
@@ -194,6 +202,14 @@ services:
       - VISION_API_KEY=${VISION_API_KEY:-}
       - VISION_MODEL=${VISION_MODEL:-gemini-2.5-flash}
       - GEMINI_TEXT_MODEL=${GEMINI_TEXT_MODEL:-gemini-2.5-flash}
+      # Ragas evaluation (judge LLM + embeddings)
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - EVAL_LLM_API_KEY=${EVAL_LLM_API_KEY:-}
+      - EVAL_LLM_MODEL=${EVAL_LLM_MODEL:-gpt-5-nano}
+      - EVAL_LLM_BASE_URL=${EVAL_LLM_BASE_URL:-https://api.openai.com/v1}
+      - EVAL_EMBEDDING_API_KEY=${EVAL_EMBEDDING_API_KEY:-}
+      - EVAL_EMBEDDING_MODEL=${EVAL_EMBEDDING_MODEL:-text-embedding-3-small}
+      - EVAL_EMBEDDING_BASE_URL=${EVAL_EMBEDDING_BASE_URL:-https://api.openai.com/v1}
     ports:
       - "${STREAMLIT_BIND_ADDRESS:-127.0.0.1}:${STREAMLIT_PORT:-8501}:8501"
     volumes:
@@ -216,9 +232,17 @@ services:
       interval: 60s
       timeout: 180s
       retries: 5
-      start_period: 180s  # Give 3 minutes for model loading
-    # profiles:
-    #   - production
+      start_period: 300s  # BGE-M3 + reranker + MinerU + LLM load (first run also downloads models)
+    # --- Optional GPU (MinerU vlm + faster embed/LLM) ---
+    # Uncomment, set MINERU_BACKEND=vlm / MINERU_DEVICE=cuda / LLAMACPP_N_GPU_LAYERS>0,
+    # and ensure the NVIDIA Container Toolkit is installed on the host.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
     logging:
       driver: "json-file"
       options:

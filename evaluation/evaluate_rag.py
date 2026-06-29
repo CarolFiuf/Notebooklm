@@ -138,7 +138,6 @@ def evaluate_with_ragas(
         Dict of metric scores
     """
     try:
-        import os
         from ragas import evaluate
         from ragas.metrics import (
             faithfulness,
@@ -251,7 +250,6 @@ def evaluate_with_ragas(
 def print_evaluation_report(
     scores: Dict[str, float],
     evaluation_data: List[Dict[str, Any]],
-    legal_scores: Dict[str, float] = None
 ):
     """
     Print formatted evaluation report
@@ -259,7 +257,6 @@ def print_evaluation_report(
     Args:
         scores: RAGAS metric scores
         evaluation_data: Evaluation data with questions/answers
-        legal_scores: Optional legal-specific metric scores
     """
     print("\n" + "="*80)
     print("RAGAS EVALUATION REPORT")
@@ -276,11 +273,6 @@ def print_evaluation_report(
     if scores:
         avg_score = sum(scores.values()) / len(scores)
         print(f"\n  📈 Average Score: {avg_score:.3f}")
-
-    # Legal-specific metrics
-    if legal_scores:
-        from legal_metrics import print_legal_metrics_report
-        print_legal_metrics_report(legal_scores)
 
     # Sample results
     print("\n📝 Sample Results:")
@@ -407,8 +399,9 @@ def parse_args():
     return parser.parse_args()
 
 
-# Example test cases for Vietnamese legal documents
-LEGAL_TEST_CASES = [
+# NOTE: Placeholder test cases left over from the legacy legal domain.
+# Replace with test cases for the target Document Intelligence domain.
+DEFAULT_TEST_CASES = [
     # Luật Đường sắt (95/2025/QH15)
     {
         "question": "Luật Đường sắt quy định phạm vi điều chỉnh như thế nào?",
@@ -487,9 +480,7 @@ LEGAL_TEST_CASES = [
 
 def main():
     """Main evaluation workflow with CLI arguments"""
-    import os
     from src.rag.rag_engine import RAGEngine
-    from legal_metrics import evaluate_legal_metrics
 
     # Parse arguments
     args = parse_args()
@@ -501,8 +492,8 @@ def main():
     if args.dataset:
         test_cases = load_test_dataset(args.dataset)
     else:
-        logger.info("Using default test cases from LEGAL_TEST_CASES")
-        test_cases = LEGAL_TEST_CASES
+        logger.info("Using default test cases from DEFAULT_TEST_CASES")
+        test_cases = DEFAULT_TEST_CASES
 
     # Validate test cases
     if not validate_test_cases(test_cases):
@@ -573,12 +564,8 @@ def main():
     else:
         logger.info("Skipping RAGAS evaluation (--llm-provider=none)")
 
-    # Evaluate legal-specific metrics
-    logger.info("Evaluating legal-specific metrics...")
-    legal_scores = evaluate_legal_metrics(evaluation_data)
-
     # Print report
-    print_evaluation_report(ragas_scores, evaluation_data, legal_scores)
+    print_evaluation_report(ragas_scores, evaluation_data)
 
     # Save results
     output_path = args.output
@@ -593,7 +580,6 @@ def main():
                 'top_k': args.top_k,
             },
             'ragas_scores': ragas_scores,
-            'legal_scores': legal_scores,
             'test_cases': evaluation_data
         }, f, ensure_ascii=False, indent=2)
 
@@ -611,9 +597,6 @@ def main():
     if ragas_scores:
         avg_ragas = sum(ragas_scores.values()) / len(ragas_scores)
         print(f"\n📊 Average RAGAS Score: {avg_ragas:.3f}")
-
-    if legal_scores:
-        print(f"📋 Article Citation Accuracy: {legal_scores.get('article_citation_accuracy', 0):.3f}")
 
     print("="*80 + "\n")
 

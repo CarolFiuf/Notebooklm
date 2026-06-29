@@ -1,8 +1,6 @@
 import sys
 from pathlib import Path
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config.settings import settings
@@ -32,8 +30,8 @@ class FakeRetrievalTool:
 
 
 class FakeAnswerTool:
-    def answer_with_context(self, question, context, route="legal_qa"):
-        return "Theo Luật Đường sắt, Điều 1 quy định phạm vi điều chỉnh của văn bản."
+    def answer_with_context(self, question, context, route="doc_qa"):
+        return "Theo tài liệu, đây là câu trả lời có dẫn nguồn."
 
     def direct_chat(self, question):
         return "Câu trả lời trực tiếp."
@@ -121,78 +119,6 @@ def test_graph_merges_text_and_image_sources():
     assert response["total_sources"] == 2
     assert any(source["source_type"] == "text" for source in response["sources"])
     assert any(source["source_type"] == "image" for source in response["sources"])
-
-
-def test_verifier_flags_missing_evidence_for_legal_route():
-    graph = build_graph()
-    update = graph.verifier_agent({
-        "route": "legal_qa",
-        "answer": "Theo luật, câu trả lời này thiếu nguồn.",
-        "evidence_sources": [],
-    })
-
-    assert update["verification"]["grounded"] is False
-    assert "no_evidence_sources" in update["verification"]["issues"]
-
-
-def test_planner_fallback_requires_clarification_without_document_scope():
-    planner = PlannerTool(gemini=GeminiTextTool(api_key=""))
-
-    plan = planner.plan("Điều 1 quy định gì?", document_ids=None, has_images=False)
-
-    assert plan["intent"] == "legal_qa"
-    assert plan["needs_clarification"] is True
-    assert plan["clarification_question"]
-    assert plan["sub_queries"]
-
-
-def test_graph_returns_clarification_instead_of_hallucinating():
-    graph = build_graph()
-
-    response_state = graph.invoke(
-        AgentRequest(
-            question="Điều 1 quy định gì?",
-            document_ids=None,
-            session_id="clarification-test",
-        )
-    )
-
-    response = response_state["response"]
-    assert response["requires_clarification"] is True
-    assert response["clarification_question"]
-    assert response["sources"] == []
-
-
-def test_parent_child_legal_chunking_creates_parent_and_child_chunks():
-    pytest.importorskip("langchain")
-    from src.processing.document_processor import DocumentProcessor
-
-    processor = DocumentProcessor(use_legal_chunking=True)
-    text = """
-LUẬT
-Luật số: 95/2025/QH15
-
-Chương I
-Điều 1. Phạm vi điều chỉnh
-1. Luật này quy định về hoạt động đường sắt, quyền và nghĩa vụ của tổ chức, cá nhân liên quan đến hoạt động đường sắt tại Việt Nam.
-2. Luật này áp dụng đối với cơ quan, tổ chức, cá nhân trong nước và nước ngoài có liên quan đến hoạt động đường sắt.
-
-Điều 2. Đối tượng áp dụng
-1. Cơ quan quản lý nhà nước, doanh nghiệp kinh doanh đường sắt và người tham gia giao thông đường sắt phải tuân thủ quy định của Luật này.
-""".strip()
-
-    chunks = processor._create_legal_chunks(
-        text,
-        {"is_legal_document": True, "document_type": "Luật", "document_number": "95/2025/QH15"},
-    )
-
-    parents = [chunk for chunk in chunks if chunk["chunk_role"] == "parent"]
-    children = [chunk for chunk in chunks if chunk["chunk_role"] == "child"]
-
-    assert parents
-    assert children
-    assert children[0]["parent_key"] == parents[0]["parent_key"]
-    assert children[0]["retrieval_text"].startswith("Luật - số 95/2025/QH15")
 
 
 def test_evidence_grader_and_citation_verifier_fallbacks():

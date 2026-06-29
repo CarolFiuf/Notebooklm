@@ -28,11 +28,11 @@ class PlannerTool:
         )
 
         prompt = f"""
-Bạn là planner cho hệ thống Agentic RAG pháp lý Việt Nam.
+Bạn là planner cho hệ thống Document Intelligence (hỏi-đáp trên tài liệu doanh nghiệp đa định dạng).
 Trả về DUY NHẤT một JSON object hợp lệ, không markdown.
 
 Nhiệm vụ:
-- Phân loại intent: normal_chat, legal_qa, summarize, compare, citation, procedure, image_extract, image_qa.
+- Phân loại intent: normal_chat, doc_qa, summarize, compare, image_extract, image_qa.
 - Xác định có cần retrieval, image, metadata, clarification không.
 - Nếu câu hỏi nhiều phần hoặc multi-hop, tách thành sub_queries ngắn, tối đa {settings.AGENT_MAX_SUB_QUERIES}.
 - Nếu câu hỏi mơ hồ, đặt needs_clarification=true và viết clarification_question.
@@ -47,7 +47,6 @@ Schema:
   "needs_clarification": false,
   "clarification_question": null,
   "sub_queries": ["..."],
-  "legal_refs": {{"articles": [], "clauses": [], "points": []}},
   "rationale": "ngắn gọn"
 }}
 
@@ -73,12 +72,8 @@ Lịch sử gần đây:
             intent = "summarize"
         elif self._contains_any(q_lower, ["so sánh", "compare", "khác nhau", "giống nhau"]):
             intent = "compare"
-        elif self._contains_any(q_lower, ["trích dẫn", "citation", "dẫn chiếu"]):
-            intent = "citation"
-        elif self._contains_any(q_lower, ["thủ tục", "procedure", "quy trình"]):
-            intent = "procedure"
-        elif has_docs or self._contains_any(q_lower, ["điều", "khoản", "luật", "nghị định", "thông tư"]):
-            intent = "legal_qa"
+        elif has_docs:
+            intent = "doc_qa"
         else:
             intent = "normal_chat"
 
@@ -86,7 +81,6 @@ Lịch sử gần đây:
         if intent == "image_qa" and has_docs:
             needs_retrieval = True
 
-        articles = [int(match) for match in re.findall(r"\bđiều\s+(\d+)", q, flags=re.IGNORECASE)]
         sub_queries = self._split_subqueries(q) or ([q] if q else [])
 
         return {
@@ -98,7 +92,6 @@ Lịch sử gần đây:
             "needs_clarification": self._needs_clarification(q, has_docs, has_images, intent),
             "clarification_question": self._clarification_question(intent) if self._needs_clarification(q, has_docs, has_images, intent) else None,
             "sub_queries": sub_queries[: settings.AGENT_MAX_SUB_QUERIES],
-            "legal_refs": {"articles": articles, "clauses": [], "points": []},
             "rationale": "fallback_rule_based",
         }
 
@@ -113,7 +106,6 @@ Lịch sử gần đây:
         ][: settings.AGENT_MAX_SUB_QUERIES]
         if not merged["sub_queries"] and merged["normalized_question"]:
             merged["sub_queries"] = [merged["normalized_question"]]
-        merged["legal_refs"] = merged.get("legal_refs") or fallback["legal_refs"]
         for key in ["needs_retrieval", "needs_image", "needs_metadata", "needs_clarification"]:
             merged[key] = self._coerce_bool(merged.get(key), fallback.get(key, False))
         return merged
@@ -125,17 +117,17 @@ Lịch sử gần đây:
     def _needs_clarification(self, question: str, has_docs: bool, has_images: bool, intent: str) -> bool:
         if has_images:
             return False
-        if intent in {"legal_qa", "summarize", "compare", "citation", "procedure"} and not has_docs:
+        if intent in {"doc_qa", "summarize", "compare"} and not has_docs:
             return True
-        short_refs = {"nó", "văn bản này", "cái này", "điều này", "luật này"}
+        short_refs = {"nó", "tài liệu này", "cái này", "văn bản này", "phần này"}
         return len(question.split()) <= 4 and any(ref in question.lower() for ref in short_refs)
 
     def _clarification_question(self, intent: str) -> str:
         if intent == "compare":
-            return "Bạn muốn so sánh những văn bản hoặc điều khoản cụ thể nào?"
+            return "Bạn muốn so sánh những tài liệu hoặc phần nội dung cụ thể nào?"
         if intent == "summarize":
-            return "Bạn muốn tóm tắt tài liệu nào? Hãy chọn hoặc tải lên văn bản cần tóm tắt."
-        return "Bạn muốn hỏi dựa trên văn bản pháp luật nào? Hãy chọn tài liệu hoặc nêu rõ số hiệu/Điều/Khoản."
+            return "Bạn muốn tóm tắt tài liệu nào? Hãy chọn hoặc tải lên tài liệu cần tóm tắt."
+        return "Bạn muốn hỏi dựa trên tài liệu nào? Hãy chọn tài liệu hoặc nêu rõ phạm vi câu hỏi."
 
     def _contains_any(self, text: str, needles: List[str]) -> bool:
         return any(needle in text for needle in needles)

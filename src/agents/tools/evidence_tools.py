@@ -18,7 +18,7 @@ class EvidenceGraderTool:
             for idx, source in enumerate(sources[:8])
         )
         prompt = f"""
-Bạn là evidence grader cho RAG pháp lý Việt Nam. Trả về DUY NHẤT JSON.
+Bạn là evidence grader cho hệ thống Document Intelligence. Trả về DUY NHẤT JSON.
 Đánh giá bằng chứng có đủ để trả lời câu hỏi không.
 
 Schema:
@@ -76,8 +76,8 @@ class ContextCompressionTool:
             return context
 
         prompt = f"""
-Bạn là context compressor cho RAG pháp lý Việt Nam.
-Hãy nén bằng chứng thành ghi chú ngắn, giữ nguyên citation Điều/Khoản/Điểm, tên/số văn bản nếu có.
+Bạn là context compressor cho hệ thống Document Intelligence.
+Hãy nén bằng chứng thành ghi chú ngắn, giữ nguyên dữ kiện quan trọng, tên/số/nhãn tài liệu và mọi trích dẫn nguồn nếu có.
 Không thêm thông tin ngoài bằng chứng.
 
 Câu hỏi: {question}
@@ -106,7 +106,7 @@ class CitationVerifierTool:
             for idx, source in enumerate(sources[:8])
         )
         prompt = f"""
-Bạn là citation verifier cho câu trả lời pháp lý. Trả về DUY NHẤT JSON.
+Bạn là citation verifier cho hệ thống Document Intelligence. Trả về DUY NHẤT JSON.
 Kiểm tra câu trả lời có bám bằng chứng không, citation có được hỗ trợ bởi sources không.
 
 Schema:

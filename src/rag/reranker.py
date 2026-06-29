@@ -158,65 +158,6 @@ class RerankerService:
             # Fallback to original order
             return documents[:top_k] if top_k else documents
 
-    def rerank_with_fusion(
-        self,
-        query: str,
-        documents: List[Dict[str, Any]],
-        top_k: int = None,
-        initial_score_weight: float = 0.3,
-        rerank_score_weight: float = 0.7
-    ) -> List[Dict[str, Any]]:
-        """
-        Rerank with score fusion (combine initial retrieval score + rerank score)
-
-        Args:
-            query: User query
-            documents: List of documents with 'score' field
-            top_k: Number of results
-            initial_score_weight: Weight for initial retrieval score
-            rerank_score_weight: Weight for rerank score
-
-        Returns:
-            Reranked documents with fused scores
-        """
-        if not documents:
-            return []
-
-        # First, get rerank scores
-        reranked = self.rerank(query, documents, top_k=None, return_scores=True)
-
-        # Normalize scores for fusion
-        initial_scores = [doc.get('score', 0) for doc in reranked]
-        rerank_scores = [doc.get('rerank_score', 0) for doc in reranked]
-
-        # Min-max normalization
-        def normalize(scores):
-            if not scores:
-                return scores
-            min_s, max_s = min(scores), max(scores)
-            if max_s == min_s:
-                return [0.5] * len(scores)
-            return [(s - min_s) / (max_s - min_s) for s in scores]
-
-        norm_initial = normalize(initial_scores)
-        norm_rerank = normalize(rerank_scores)
-
-        # Compute fused scores
-        for i, doc in enumerate(reranked):
-            fused_score = (
-                initial_score_weight * norm_initial[i] +
-                rerank_score_weight * norm_rerank[i]
-            )
-            doc['fused_score'] = fused_score
-
-        # Re-sort by fused score
-        reranked = sorted(reranked, key=lambda x: x['fused_score'], reverse=True)
-
-        if top_k:
-            reranked = reranked[:top_k]
-
-        return reranked
-
     def get_model_info(self) -> Dict[str, Any]:
         """Get reranker model information"""
         return {

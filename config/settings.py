@@ -1,6 +1,5 @@
 """
-Unified Settings for Vietnamese Legal RAG System
-Consolidated from config.py + vietnam_legal_config.py (removed unused configs)
+Unified Settings for the Document Intelligence System
 """
 import os
 from pathlib import Path
@@ -40,17 +39,17 @@ class Settings(BaseSettings):
     QDRANT_PORT: int = 6333
     QDRANT_GRPC_PORT: int = 6334
     QDRANT_API_KEY: str = ""
-    QDRANT_COLLECTION_NAME: str = "document_embeddings"
+    QDRANT_COLLECTION_NAME: str = "text_chunks"
     QDRANT_USE_HTTPS: bool = False
 
     # LLM Configuration - llama.cpp
     LLM_MODEL_PATH: str = ""
-    LLM_MODEL_NAME: str = "gemma-4-26b-a4b-it-Q4_K_M.gguf"
+    LLM_MODEL_NAME: str = "gemma-4-26b-a4b-it-UD-Q4_K_M.gguf"
     LLM_MODEL_FAMILY: str = "gemma"  # "gemma" | "qwen" - controls chat template & stop tokens
     LLM_MAX_TOKENS: int = 2048
     LLM_TEMPERATURE: float = 0.1
     LLM_TOP_P: float = 0.9
-    LLM_CONTEXT_LENGTH: int = 8192  # Larger context window for Gemma 4 26B-A4B-it.
+    LLM_CONTEXT_LENGTH: int = 8192  # Gemma 4 supports long context; fits parent chunks + multiple results.
 
     # llama.cpp specific settings
     LLAMACPP_N_GPU_LAYERS: int = 0
@@ -59,7 +58,9 @@ class Settings(BaseSettings):
     LLAMACPP_VERBOSE: bool = False
 
     # Embedding Configuration
-    EMBEDDING_MODEL_NAME: str = "Qwen/Qwen3-Embedding-0.6B"
+    # One-way-door decision: BGE-M3 (MIT, strong Vietnamese, native dense+sparse, 8192 ctx, dim 1024).
+    # Changing this requires re-embedding + re-indexing the entire corpus.
+    EMBEDDING_MODEL_NAME: str = "BAAI/bge-m3"
     EMBEDDING_DIMENSION: int = 1024
 
     # Retrieval Configuration
@@ -74,9 +75,17 @@ class Settings(BaseSettings):
     SEMANTIC_WEIGHT: float = 0.7  # Weight for semantic/dense search (lower for exact queries)
     BM25_WEIGHT: float = 0.3  # Weight for BM25/keyword search (higher for exact match)
 
-    # Document Processing & Chunking
-    CHUNK_SIZE: int = 20000  # Increased from 1200 to reduce broken chunks
-    CHUNK_OVERLAP: int = 200  # Increased from 150 for better context
+    # Document Processing & Chunking (structure-aware parent-child, measured in TOKENS)
+    CHUNK_CHILD_TOKENS: int = 320       # embedded unit (precise retrieval)
+    CHUNK_PARENT_TOKENS: int = 1024     # context returned to the LLM (cap)
+    CHUNK_OVERLAP_TOKENS: int = 64      # overlap between children
+
+    # Contextual Retrieval (Anthropic) — see spec §5.6.6.
+    # OFF by default: generating per-child context with the LLM is an ingest cost.
+    # When ON, a short context (derived from the chunk's PARENT) is prepended to
+    # retrieval_text before embedding. Toggling requires re-embedding (not a schema change).
+    CONTEXTUAL_RETRIEVAL: bool = False
+    CONTEXTUAL_CONTEXT_MAX_TOKENS: int = 96
 
     # File Processing
     MAX_FILE_SIZE_MB: int = 100
@@ -114,6 +123,22 @@ class Settings(BaseSettings):
     VISION_INLINE_MAX_MB: int = 18
     IMAGE_ASSETS_DIR: Path = DATA_DIR / "assets"
 
+    # ========================================================================
+    # MinerU Parsing (Ingestion & Parsing layer)
+    # ========================================================================
+    # Backend chọn engine bóc tách của MinerU. Đổi thủ công qua env MINERU_BACKEND.
+    # Output giống nhau giữa các backend → code tích hợp không đổi (cửa hai chiều).
+    #   - "pipeline" : engine mô-đun, chạy CPU, độ chính xác ~86, không cần GPU.
+    #   - "vlm"      : VLM end-to-end, cần GPU ≥8GB, độ chính xác ~95.
+    #   - "hybrid"   : kết hợp (cần GPU).
+    MINERU_BACKEND: str = os.getenv("MINERU_BACKEND", "pipeline")
+    # Thiết bị cho backend vlm/hybrid: "cpu" | "cuda" | "cuda:0" | "mps".
+    MINERU_DEVICE: str = os.getenv("MINERU_DEVICE", "cpu")
+    # Ngôn ngữ ưu tiên cho OCR (MinerU hỗ trợ 109 ngôn ngữ); "" = auto.
+    MINERU_LANG: str = os.getenv("MINERU_LANG", "")
+    # Thư mục output trung gian của MinerU (chứa content_list.json, ảnh trang...).
+    MINERU_OUTPUT_DIR: Path = DATA_DIR / "mineru_out"
+
     @field_validator("DEBUG", mode="before")
     @classmethod
     def parse_debug_flag(cls, value):
@@ -135,6 +160,14 @@ class Settings(BaseSettings):
         if isinstance(value, str) and value.lower() in {"hybrid", "api", "local"}:
             return "gemini"
         return value
+
+    @field_validator("MINERU_BACKEND", mode="before")
+    @classmethod
+    def normalize_mineru_backend(cls, value):
+        normalized = str(value or "pipeline").strip().lower()
+        if normalized not in {"pipeline", "vlm", "hybrid"}:
+            return "pipeline"
+        return normalized
 
     @field_validator("VISION_MODEL", mode="before")
     @classmethod
@@ -171,18 +204,6 @@ class Settings(BaseSettings):
         return f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
 
     @property
-    def qdrant_url(self) -> str:
-        protocol = "https" if self.QDRANT_USE_HTTPS else "http"
-        return f"{protocol}://{self.QDRANT_HOST}:{self.QDRANT_PORT}"
-
-    @property
-    def redis_url(self) -> str:
-        if self.REDIS_PASSWORD:
-            return f"redis://:{self.REDIS_PASSWORD}@{self.REDIS_HOST}:{self.REDIS_PORT}"
-        else:
-            return f"redis://{self.REDIS_HOST}:{self.REDIS_PORT}"
-
-    @property
     def model_path(self) -> Path:
         if self.LLM_MODEL_PATH:
             return Path(self.LLM_MODEL_PATH)
@@ -201,12 +222,6 @@ settings = Settings()
 # Ensure directories exist
 for directory in [settings.DATA_DIR, settings.DOCUMENTS_DIR,
                   settings.EMBEDDINGS_DIR, settings.MODELS_DIR, settings.LOGS_DIR,
-                  settings.EVAL_RESULTS_DIR, settings.IMAGE_ASSETS_DIR]:
+                  settings.EVAL_RESULTS_DIR, settings.IMAGE_ASSETS_DIR,
+                  settings.MINERU_OUTPUT_DIR]:
     directory.mkdir(parents=True, exist_ok=True)
-
-
-# Backward compatibility: Export LEGAL_CHUNKING_CONFIG for document_processor.py
-LEGAL_CHUNKING_CONFIG = {
-    "chunk_size": settings.CHUNK_SIZE,
-    "chunk_overlap": settings.CHUNK_OVERLAP,
-}

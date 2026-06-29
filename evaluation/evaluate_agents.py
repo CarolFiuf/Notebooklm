@@ -3,7 +3,7 @@ Evaluate the multi-agent orchestrator.
 
 Usage:
     python -m evaluation.evaluate_agents --questions evaluation/test_dataset_template.json
-    python -m evaluation.evaluate_agents --question "Điều 1 quy định gì?" --document-ids 1,2
+    python -m evaluation.evaluate_agents --question "Tài liệu này nói về điều gì?" --document-ids 1,2
 """
 import argparse
 import json
@@ -92,7 +92,7 @@ def load_questions(path: Optional[str], single_question: Optional[str]) -> List[
         return [single_question]
     if not path:
         return [
-            "Luật Đường sắt quy định phạm vi điều chỉnh như thế nào?",
+            "Tài liệu này nói về nội dung gì?",
             "Tóm tắt các điểm chính trong tài liệu đã chọn.",
         ]
 

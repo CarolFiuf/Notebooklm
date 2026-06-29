@@ -2,7 +2,6 @@ from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, J
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session, relationship
 from datetime import datetime
-from typing import Generator
 import logging
 import os
 
@@ -59,23 +58,26 @@ class DocumentChunk(Base):
     parent_chunk_id = Column(Integer, ForeignKey('document_chunks.id', ondelete='CASCADE'),
                              nullable=True, index=True)
     chunk_index = Column(Integer, nullable=False)
-    chunk_role = Column(String(50), nullable=False, default="legacy", index=True)
+    chunk_role = Column(String(16), nullable=False, default="text", index=True)  # text | parent | child
+    modality = Column(String(16), nullable=False, default="text", index=True)    # text | table | image
     content = Column(Text, nullable=False)
     retrieval_text = Column(Text, nullable=True)
+    structure_path = Column(JSON, nullable=True)   # {heading, section, subsection, page, bbox}
+    page_number = Column(Integer, nullable=True, index=True)
     content_hash = Column(String(64), nullable=True, index=True)
-    legal_path = Column(JSON, nullable=True)
     chunk_metadata = Column(JSON, nullable=True)
     embedding_id = Column(String(100), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
-    
+
     # ✅ ADDED: Relationship to document
     document = relationship("Document", back_populates="chunks")
-    
+
     # ✅ ADDED: Composite index for better query performance
     __table_args__ = (
         Index('idx_doc_chunk', 'document_id', 'chunk_index'),
         Index('idx_doc_chunk_role', 'document_id', 'chunk_role'),
         Index('idx_doc_parent_chunk', 'document_id', 'parent_chunk_id'),
+        Index('idx_doc_chunk_page', 'document_id', 'page_number'),
     )
     
     def __repr__(self):
@@ -116,6 +118,7 @@ class DocumentAsset(Base):
     layout_json = Column(JSON, nullable=True)
     caption = Column(Text, nullable=True)
     confidence = Column(Float, nullable=True)
+    embedding_id = Column(String(100), nullable=True, index=True)  # → point in Qdrant image_chunks (M4)
     asset_metadata = Column("metadata", JSON, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -160,18 +163,6 @@ class AgentRun(Base):
 # ✅ ADDED: Import Index for composite indexes
 
 # Database connection helpers
-def get_db() -> Generator[Session, None, None]:
-    """Dependency to get database session"""
-    db = SessionLocal()
-    try:
-        yield db
-    except Exception as e:
-        logger.error(f"Database session error: {e}")
-        db.rollback()
-        raise
-    finally:
-        db.close()
-
 def get_db_session() -> Session:
     """Get database session directly"""
     return SessionLocal()
@@ -185,59 +176,3 @@ def init_database():
         logger.error(f"Error initializing database: {e}")
         raise
 
-def check_database_connection() -> bool:
-    """Check database connection"""
-    try:
-        db = get_db_session()
-        db.execute("SELECT 1")
-        db.close()
-        return True
-    except Exception as e:
-        logger.error(f"Database connection failed: {e}")
-        return False
-
-# ✅ ADDED: Database maintenance functions
-def get_database_stats() -> dict:
-    """Get database statistics"""
-    try:
-        db = get_db_session()
-        stats = {
-            'total_documents': db.query(Document).count(),
-            'total_chunks': db.query(DocumentChunk).count(),
-            'total_conversations': db.query(Conversation).count(),
-            'total_assets': db.query(DocumentAsset).count(),
-            'total_agent_runs': db.query(AgentRun).count(),
-            'completed_documents': db.query(Document).filter(
-                Document.processing_status == 'completed'
-            ).count()
-        }
-        db.close()
-        return stats
-    except Exception as e:
-        logger.error(f"Error getting database stats: {e}")
-        return {}
-
-def cleanup_orphaned_chunks() -> int:
-    """Clean up chunks without documents"""
-    try:
-        db = get_db_session()
-        
-        # Find orphaned chunks
-        orphaned = db.query(DocumentChunk).filter(
-            ~DocumentChunk.document_id.in_(
-                db.query(Document.id)
-            )
-        )
-        
-        count = orphaned.count()
-        if count > 0:
-            orphaned.delete(synchronize_session=False)
-            db.commit()
-            logger.info(f"Cleaned up {count} orphaned chunks")
-        
-        db.close()
-        return count
-        
-    except Exception as e:
-        logger.error(f"Error cleaning orphaned chunks: {e}")
-        return 0

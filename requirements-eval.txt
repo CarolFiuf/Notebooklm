@@ -1,0 +1,9 @@
+# Evaluation-only dependencies (RAGAS harness in evaluation/).
+# NOT installed in the runtime image — these pull a large, loosely-bounded tree
+# (langchain + datasets + openai) that bloats the resolver. Install separately when
+# running evaluation:  pip install -r requirements-eval.txt
+-r requirements.txt
+
+ragas>=0.1.0              # RAG Assessment framework
+datasets                 # evaluation dataset management
+langchain-openai>=0.0.5  # RAGAS judge via OpenAI-compatible APIs (FPT Cloud, etc.)

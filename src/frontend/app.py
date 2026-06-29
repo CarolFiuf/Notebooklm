@@ -1,10 +1,7 @@
 import streamlit as st
 import uuid
 import logging
-from pathlib import Path
-from datetime import datetime
-from typing import List, Dict, Any, Optional
-import pandas as pd
+from typing import List, Dict, Any
 import time
 
 # Configure logging
@@ -12,14 +9,12 @@ from src.utils.logging_config import setup_logging
 setup_logging()
 
 # Import application components
-from config.settings import settings
 from src.utils.database import init_database, get_db_session, Document
 from src.utils.file_utils import save_uploaded_file
 from src.processing.document_processor import process_and_save_document
 from src.rag.rag_engine import initialize_rag_system
 from src.agents.orchestrator import initialize_agent_system
 from src.agents.tools.image_tools import persist_uploaded_asset
-from src.utils.exceptions import NotebookLMError
 from src.rag.embedding_pipeline import process_document_embeddings
 
 logger = logging.getLogger(__name__)
@@ -33,7 +28,7 @@ st.set_page_config(
     menu_items={
         'Get Help': None,
         'Report a bug': None,
-        'About': "Legal RAG - AI-powered document chat system"
+        'About': "Document Intelligence - AI-powered document chat system"
     }
 )
 
@@ -124,7 +119,7 @@ def initialize_system():
 
 def display_header():
     """Display application header"""
-    st.markdown('<h1 class="main-header">Legal RAG</h1>', unsafe_allow_html=True)
+    st.markdown('<h1 class="main-header">Document Intelligence</h1>', unsafe_allow_html=True)
     st.markdown("---")
 
 def handle_file_upload():
@@ -248,7 +243,7 @@ def load_documents_from_db() -> List[Dict[str, Any]]:
                 'processing_status': doc.processing_status,
                 'total_chunks': doc.total_chunks,
                 'summary': doc.summary,
-                'document_metadata': doc.document_metadata or {}  # Include metadata for legal documents
+                'document_metadata': doc.document_metadata or {}  # Document metadata
             }
             doc_list.append(doc_dict)
 
@@ -281,16 +276,7 @@ def display_document_library():
     for doc in documents:
         status_emoji = get_status_emoji(doc['processing_status'])
 
-        # Add legal document indicator
-        doc_metadata = doc.get('document_metadata', {}) or {}
-        legal_metadata = doc_metadata.get('legal_metadata') or (
-            doc_metadata if doc_metadata.get('document_type') else {}
-        )
-        legal_indicator = ""
-        if legal_metadata and legal_metadata.get('document_type'):
-            legal_indicator = "⚖️ "  # Legal document indicator
-
-        display_name = f"{status_emoji} {legal_indicator}{doc['filename'][:30]}{'...' if len(doc['filename']) > 30 else ''}"
+        display_name = f"{status_emoji} {doc['filename'][:30]}{'...' if len(doc['filename']) > 30 else ''}"
         doc_options[display_name] = doc['id']
     
     # Multi-select for documents
@@ -319,53 +305,6 @@ def display_document_library():
                 st.write("**Status:**", format_status(doc['processing_status']))
 
             st.write("**Uploaded:**", doc['upload_date'].strftime('%Y-%m-%d %H:%M'))
-
-            # Show legal metadata if available
-            doc_metadata = doc.get('document_metadata', {}) or {}
-            legal_metadata = doc_metadata.get('legal_metadata') or (
-                doc_metadata if doc_metadata.get('document_type') else {}
-            )
-            if legal_metadata and legal_metadata.get('document_type'):
-                st.markdown("---")
-                st.markdown("**⚖️ Thông Tin Pháp Lý:**")
-
-                # Document type with hierarchy badge
-                doc_type = legal_metadata.get('document_type')
-                hierarchy = legal_metadata.get('hierarchy_level')
-                if doc_type:
-                    if hierarchy:
-                        st.write(f"📋 **Loại:** {doc_type} (Cấp {hierarchy})")
-                    else:
-                        st.write(f"📋 **Loại:** {doc_type}")
-
-                # Document number
-                doc_num = legal_metadata.get('document_number')
-                if doc_num:
-                    st.write(f"🔢 **Số hiệu:** {doc_num}")
-
-                # Issue date
-                issue_date = legal_metadata.get('issue_date')
-                if issue_date:
-                    st.write(f"📅 **Ban hành:** {issue_date}")
-
-                # Effective date
-                effective_date = legal_metadata.get('effective_date')
-                if effective_date:
-                    st.write(f"✅ **Hiệu lực:** {effective_date}")
-
-                # Issuing authority
-                authority = legal_metadata.get('issuing_authority')
-                if authority:
-                    st.write(f"🏛️ **Cơ quan:** {authority}")
-
-                # Related documents
-                replaces = legal_metadata.get('replaces', [])
-                if replaces:
-                    st.write(f"🔄 **Thay thế:** {', '.join(replaces[:2])}")
-
-                amended_by = legal_metadata.get('amended_by', [])
-                if amended_by:
-                    st.write(f"📝 **Sửa đổi bởi:** {', '.join(amended_by[:2])}")
 
             # Show duplicate warning if applicable
             processing_status = st.session_state.processing_status.get(doc['id'])
@@ -518,26 +457,12 @@ def display_conversation_history():
         with st.chat_message("assistant", avatar="🤖"):
             st.write(assistant_msg)
             
-            # Display sources with legal structure info
+            # Display sources
             if sources:
                 with st.expander(f"📚 Sources ({len(sources)} found)", expanded=False):
                     for j, source in enumerate(sources):
-                        # Build source header with legal structure
                         source_header = f"**Source {j+1}: {source.get('document_filename', 'Unknown')}**"
-
-                        # Add legal structure info if available
                         metadata = source.get('metadata', {})
-                        legal_parts = []
-
-                        if metadata.get('chapter'):
-                            legal_parts.append(f"Chương {metadata['chapter']}")
-                        if metadata.get('section'):
-                            legal_parts.append(f"Mục {metadata['section']}")
-                        if metadata.get('article'):
-                            legal_parts.append(f"Điều {metadata['article']}")
-
-                        if legal_parts:
-                            source_header += f" *({' - '.join(legal_parts)})*"
 
                         st.markdown(source_header)
 
@@ -550,7 +475,6 @@ def display_conversation_history():
                             score = source.get('score', 0)
                             st.metric("Relevance", f"{score:.3f}")
 
-                            # Show chunk type if legal document
                             chunk_type = metadata.get('chunk_type')
                             if chunk_type and chunk_type != 'standard':
                                 st.caption(f"Type: {chunk_type}")
@@ -666,17 +590,6 @@ def _display_agent_sources(sources: List[Dict[str, Any]]):
             source_header = f"**Source {i+1}: {source.get('document_filename', 'Unknown')}**"
             if source_type == "image":
                 source_header += " *(Gemini VLM)*"
-
-            metadata = source.get('metadata', {})
-            legal_parts = []
-            if metadata.get('chapter'):
-                legal_parts.append(f"Chương {metadata['chapter']}")
-            if metadata.get('section'):
-                legal_parts.append(f"Mục {metadata['section']}")
-            if metadata.get('article'):
-                legal_parts.append(f"Điều {metadata['article']}")
-            if legal_parts:
-                source_header += f" *({' - '.join(legal_parts)})*"
 
             st.markdown(source_header)
             col1, col2 = st.columns([3, 1])
