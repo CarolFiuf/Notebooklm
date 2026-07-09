@@ -884,7 +884,7 @@ class AgentGraph:
         ):
             update["needs_answer_revision"] = True
             update["verify_count"] = verify_count + 1
-            update["revision_feedback"] = [str(item) for item in (unsupported or issues)][:8]
+            update["revision_feedback"] = self._build_revision_feedback(unsupported, issues)
             update["trace"].append(
                 trace_event(
                     "citation_verifier",
@@ -894,6 +894,33 @@ class AgentGraph:
                 )
             )
         return update
+
+    @staticmethod
+    def _build_revision_feedback(unsupported: List[Any], issues: List[Any]) -> List[str]:
+        """Turn the verifier's (now structured) unsupported_claims into ACTIONABLE feedback so the
+        revision pass fixes the citation instead of repeating it. Handles both the new dict shape
+        {claim, cited_source, correct_source} and legacy plain-string claims."""
+        feedback: List[str] = []
+        for item in (unsupported or []):
+            if isinstance(item, dict):
+                claim = str(item.get("claim") or "").strip()
+                cited = item.get("cited_source")
+                correct = item.get("correct_source")
+                if correct:  # supported, but the answer pointed at the wrong source -> relabel
+                    cited_txt = f"[Source {cited}]" if cited else "nguồn đã trích"
+                    feedback.append(
+                        f"Ý '{claim}' thật ra được [Source {correct}] hỗ trợ, không phải {cited_txt} "
+                        f"— sửa lại citation thành [Source {correct}]."
+                    )
+                else:  # not in any source -> drop it
+                    feedback.append(
+                        f"Ý '{claim}' không có nguồn nào hỗ trợ — bỏ ý này hoặc chỉ nêu khi có nguồn."
+                    )
+            else:
+                feedback.append(str(item))
+        if not feedback:
+            feedback = [str(i) for i in (issues or [])]
+        return feedback[:8]
 
     def finalizer(self, state: AgentState) -> Dict[str, Any]:
         start = time.time()

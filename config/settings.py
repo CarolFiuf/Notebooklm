@@ -147,18 +147,19 @@ class Settings(BaseSettings):
     #   economy = planner + grader + compressor (high-frequency judgement/compression)
     # FREE key: cascade DOWN through these models as each hits 429 (no marginal cost -> start strong).
     # When the whole free cascade for a tier is exhausted, that tier fails over to the PAID key's
-    # single cheap model. Coupling: economy drops the model that quality is currently using (so both
-    # tiers don't pile onto the same free-lite quota) — e.g. once quality falls to 3.1-flash-lite,
-    # economy skips it and starts at 2.5-flash. Free cascades apply only when a paid fallback exists;
-    # single-key setups stay on the cheap paid model (never burn the pricey 3.x on an unknown key).
+    # single model. Coupling: economy drops the model that quality is currently using (so both tiers
+    # don't pile onto the same free-lite quota) — e.g. once quality falls to 3.1-flash-lite, economy
+    # skips it and starts at 2.5-flash. When a tier's free cascade is exhausted it fails over to the
+    # PAID key. Free cascades apply only when a paid fallback exists; single-key setups stay on the
+    # paid model (never burn a pricey 3.x on an unknown key).
     GEMINI_FREE_QUALITY_CASCADE: List[str] = [m.strip() for m in os.getenv(
         "GEMINI_FREE_QUALITY_CASCADE",
         "gemini-3.5-flash,gemini-3-flash,gemini-3.1-flash-lite").split(",") if m.strip()]
     GEMINI_FREE_ECONOMY_CASCADE: List[str] = [m.strip() for m in os.getenv(
         "GEMINI_FREE_ECONOMY_CASCADE",
-        "gemini-3.1-flash-lite,gemini-2.5-flash,gemini-2.5-flash-lite").split(",") if m.strip()]
+        "gemini-3.1-flash-lite,gemini-2.5-flash").split(",") if m.strip()]
     GEMINI_PAID_ANSWER_MODEL: str = os.getenv("GEMINI_PAID_ANSWER_MODEL", "gemini-2.5-flash")
-    GEMINI_PAID_AGENT_MODEL: str = os.getenv("GEMINI_PAID_AGENT_MODEL", "gemini-2.5-flash-lite")
+    GEMINI_PAID_AGENT_MODEL: str = os.getenv("GEMINI_PAID_AGENT_MODEL", "gemini-3.1-flash-lite")
     VISION_TIMEOUT_SECONDS: int = 180
     VISION_INLINE_MAX_MB: int = 18
     IMAGE_ASSETS_DIR: Path = DATA_DIR / "assets"

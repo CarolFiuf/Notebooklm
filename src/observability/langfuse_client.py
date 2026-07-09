@@ -118,21 +118,22 @@ def log_generation(
     client = get_langfuse()
     if client is None:
         return
+    usage_details = _usage_details(usage) if usage is not None else None
     try:
-        gen = client.start_generation(
-            name=name,
-            model=model,
-            input=input_text,
-            metadata={"tier": tier},
-        )
-        try:
-            gen.update(
-                output=output_text,
-                usage_details=_usage_details(usage) if usage is not None else None,
-                cost_details=cost,
+        # v3 recommended API; fall back to the (deprecated) start_generation on older SDKs.
+        if hasattr(client, "start_observation"):
+            gen = client.start_observation(
+                name=name, as_type="generation", model=model, input=input_text,
+                metadata={"tier": tier}, usage_details=usage_details, cost_details=cost,
             )
-        finally:
-            gen.end()
+            gen.update(output=output_text)
+        else:
+            gen = client.start_generation(
+                name=name, model=model, input=input_text, metadata={"tier": tier},
+                usage_details=usage_details, cost_details=cost,
+            )
+            gen.update(output=output_text)
+        gen.end()
     except Exception as exc:  # never let observability break a generation
         logger.debug("Langfuse log_generation failed: %s", exc)
 

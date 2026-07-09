@@ -6,7 +6,10 @@ from src.agents.tools.gemini_text import GeminiTextTool
 
 class EvidenceGraderTool:
     def __init__(self, gemini: Optional[GeminiTextTool] = None):
-        self.gemini = gemini or GeminiTextTool(tier="economy")
+        # quality tier: the grader does reading-comprehension judgement AND gates the retry loop
+        # (a false "insufficient" triggers extra retrieval+rerank). Economy (flash-lite) gave
+        # false-negatives here, so it shares the verifier's stronger tier.
+        self.gemini = gemini or GeminiTextTool(tier="quality")
 
     def grade(self, question: str, sources: List[Dict[str, Any]], retry_count: int = 0) -> Dict[str, Any]:
         fallback = self._fallback_grade(question, sources, retry_count)
@@ -80,8 +83,14 @@ class ContextCompressionTool:
 
         prompt = f"""
 Bạn là context compressor cho hệ thống Document Intelligence.
-Hãy nén bằng chứng thành ghi chú ngắn, giữ nguyên dữ kiện quan trọng, tên/số/nhãn tài liệu và mọi trích dẫn nguồn nếu có.
+Hãy nén bằng chứng thành ghi chú ngắn, giữ nguyên dữ kiện quan trọng, tên/số/nhãn tài liệu.
 Không thêm thông tin ngoài bằng chứng.
+
+QUAN TRỌNG — giữ nguyên nhãn nguồn:
+- Bằng chứng được chia theo các nhãn [Source 1], [Source 2], ...
+- MỖI dữ kiện/ý bạn giữ lại PHẢI kèm đúng nhãn [Source N] của nguồn chứa nó (đặt ngay sau ý đó).
+- TUYỆT ĐỐI không đổi số nguồn, không gộp dữ kiện của các nguồn khác nhau vào chung một nhãn,
+  không gán dữ kiện sang nhãn khác. Nếu một ý xuất hiện ở nhiều nguồn, ghi mọi nhãn [Source a][Source b].
 
 Câu hỏi: {question}
 
@@ -114,7 +123,14 @@ class CitationVerifierTool:
         )
         prompt = f"""
 Bạn là citation verifier cho hệ thống Document Intelligence. Trả về DUY NHẤT JSON.
-Kiểm tra câu trả lời có bám bằng chứng không, citation có được hỗ trợ bởi sources không.
+Kiểm tra câu trả lời có bám bằng chứng không, và citation [Source N] có TRỎ ĐÚNG nguồn chứa dữ kiện không.
+
+Quy tắc chấm:
+- Một ý được coi là bám nguồn khi VĂN BẢN của nguồn được trích thực sự nêu ý đó (không xét theo tiêu đề/mục).
+- Nếu một ý bị trích SAI số nguồn nhưng thực ra CÓ trong một nguồn khác trong danh sách, đó là lỗi citation
+  SỬA ĐƯỢC: điền "correct_source" = số nguồn đúng. Đây vẫn tính là chưa grounded (cần sửa nhãn).
+- Nếu một ý KHÔNG có trong bất kỳ nguồn nào, điền "correct_source": null (bịa đặt, phải bỏ).
+- "cited_source" = số nguồn mà câu trả lời đã trích cho ý đó (null nếu không trích).
 
 Schema:
 {{
@@ -122,14 +138,16 @@ Schema:
   "needs_revision": false,
   "confidence": 0.0,
   "issues": [],
-  "unsupported_claims": []
+  "unsupported_claims": [
+    {{"claim": "trích ngắn ý bị sai", "cited_source": 2, "correct_source": 1}}
+  ]
 }}
 
 Câu hỏi: {question}
 Câu trả lời:
 {answer}
 
-Sources:
+Sources (đánh số [1], [2], ... đúng thứ tự [Source N] trong câu trả lời):
 {source_preview}
 """
         result = self.gemini.generate_json(prompt, fallback=fallback)

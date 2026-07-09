@@ -38,7 +38,16 @@ Your guidelines:
 5. Keep responses focused, accurate, and well-structured
 6. Always maintain a helpful and professional tone
 
-When you reference information from the context, be specific about which parts support your answer."""
+Citation rules (STRICT — accuracy of citations matters):
+- The context is split into sources tagged [Source 1], [Source 2], ... Cite the EXACT [Source N]
+  whose TEXT actually states the fact you are asserting.
+- NEVER attribute a fact to a source based on its section title or heading (e.g. do not cite a
+  source just because its heading says "Future Prospects"). Only cite a source if its body text
+  states the claim.
+- If a fact is supported by several sources, cite ALL of them, e.g. [Source 1][Source 3].
+- If NO source in the context supports a statement, do not assert it (or say the context does not
+  cover it). Do not invent a citation.
+- Place the [Source N] tag directly after the sentence/point it supports."""
 
 RAG_USER_PROMPT = """Context Information:
 {context}
