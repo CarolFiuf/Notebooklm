@@ -6,10 +6,10 @@ from src.agents.tools.gemini_text import GeminiTextTool
 
 class EvidenceGraderTool:
     def __init__(self, gemini: Optional[GeminiTextTool] = None):
-        # quality tier: the grader does reading-comprehension judgement AND gates the retry loop
-        # (a false "insufficient" triggers extra retrieval+rerank). Economy (flash-lite) gave
-        # false-negatives here, so it shares the verifier's stronger tier.
-        self.gemini = gemini or GeminiTextTool(tier="quality")
+        # economy tier: a Langfuse A/B on "future directions of RAG" showed the quality model
+        # returned the SAME "insufficient" verdict as economy (+55s, +$0.011 for nothing) — the
+        # grader's misses were true-negatives (retrieval recall), not model weakness. Keep it cheap.
+        self.gemini = gemini or GeminiTextTool(tier="economy")
 
     def grade(self, question: str, sources: List[Dict[str, Any]], retry_count: int = 0) -> Dict[str, Any]:
         fallback = self._fallback_grade(question, sources, retry_count)
