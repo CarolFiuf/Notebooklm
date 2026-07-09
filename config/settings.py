@@ -42,6 +42,12 @@ class Settings(BaseSettings):
     QDRANT_COLLECTION_NAME: str = "text_chunks"
     QDRANT_USE_HTTPS: bool = False
 
+    # Which backend synthesises the FINAL answer:
+    #   "gemini" -> Gemini API (fast, needs GEMINI_API_KEY; sends retrieved context to Google)
+    #   "gemma"  -> local Gemma via llama.cpp (fully private, but ~minutes/query on CPU)
+    # Any failure or missing Gemini config falls back to local Gemma automatically.
+    LLM_ANSWER_PROVIDER: str = os.getenv("LLM_ANSWER_PROVIDER", "gemini")
+
     # LLM Configuration - llama.cpp
     LLM_MODEL_PATH: str = ""
     LLM_MODEL_NAME: str = "gemma-4-26b-a4b-it-UD-Q4_K_M.gguf"
@@ -70,6 +76,7 @@ class Settings(BaseSettings):
     # Reranker Configuration
     RERANKER_MODEL_NAME: str = "BAAI/bge-reranker-v2-m3"  # Multilingual, good for Vietnamese
     ENABLE_RERANKING: bool = True
+    RERANK_CANDIDATES_MAX: int = int(os.getenv("RERANK_CANDIDATES_MAX", "20"))  # cap docs sent to the (slow CPU) reranker
 
     # Hybrid Search Weights
     SEMANTIC_WEIGHT: float = 0.7  # Weight for semantic/dense search (lower for exact queries)
@@ -112,16 +119,70 @@ class Settings(BaseSettings):
     AGENT_TRACE_MAX_ITEMS: int = 50
     AGENT_ENABLE_LLM_PLANNER: bool = True
     AGENT_ENABLE_CONTEXT_COMPRESSION: bool = True
+    # Summarize route loads the whole document (parent chunks) instead of top-k retrieval;
+    # cap the concatenated context so it stays within a sane token/cost budget.
+    SUMMARY_CONTEXT_MAX_CHARS: int = int(os.getenv("SUMMARY_CONTEXT_MAX_CHARS", "120000"))
+    # If the whole-doc text exceeds this, summarize via map-reduce (summarize segments of this
+    # size, then summarize the partials) instead of one call — avoids dropping the doc's tail.
+    SUMMARY_MAP_CHARS: int = int(os.getenv("SUMMARY_MAP_CHARS", "45000"))
 
     # Vision / image processing
     VISION_PROVIDER: str = "gemini"  # gemini or disabled
-    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", ""))
+    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", ""))  # primary (free tier, used first)
+    # Fallback key used ONLY when the primary hits 429/quota. Put the PAID key here.
+    GEMINI_API_KEY_PAID: str = os.getenv("GEMINI_API_KEY_PAID", "")
+    # After the primary 429s, cool it down this long before retrying it (covers RPM & RPD).
+    GEMINI_FREE_COOLDOWN_SECONDS: int = int(os.getenv("GEMINI_FREE_COOLDOWN_SECONDS", "60"))
+    # Short cooldown for transient 5xx (503 UNAVAILABLE / 500) — advance cascade but retry soon.
+    GEMINI_TRANSIENT_COOLDOWN_SECONDS: int = int(os.getenv("GEMINI_TRANSIENT_COOLDOWN_SECONDS", "5"))
+    # On a transient 5xx, retry the SAME model this many times (linear backoff) before downgrading,
+    # so a momentary blip doesn't needlessly drop answer quality to a weaker model.
+    GEMINI_TRANSIENT_RETRIES: int = int(os.getenv("GEMINI_TRANSIENT_RETRIES", "1"))
+    GEMINI_TRANSIENT_BACKOFF_SECONDS: float = float(os.getenv("GEMINI_TRANSIENT_BACKOFF_SECONDS", "0.8"))
     VISION_API_KEY: str = os.getenv("VISION_API_KEY", os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", "")))
     VISION_MODEL: str = os.getenv("VISION_MODEL", os.getenv("GEMINI_MODEL", "gemini-2.5-flash"))
     GEMINI_TEXT_MODEL: str = os.getenv("GEMINI_TEXT_MODEL", os.getenv("VISION_MODEL", os.getenv("GEMINI_MODEL", "gemini-2.5-flash")))
+    # Model routing per node tier. Node tiers:
+    #   quality = answer synthesis + citation verifier (user-facing / gates correctness)
+    #   economy = planner + grader + compressor (high-frequency judgement/compression)
+    # FREE key: cascade DOWN through these models as each hits 429 (no marginal cost -> start strong).
+    # When the whole free cascade for a tier is exhausted, that tier fails over to the PAID key's
+    # single cheap model. Coupling: economy drops the model that quality is currently using (so both
+    # tiers don't pile onto the same free-lite quota) — e.g. once quality falls to 3.1-flash-lite,
+    # economy skips it and starts at 2.5-flash. Free cascades apply only when a paid fallback exists;
+    # single-key setups stay on the cheap paid model (never burn the pricey 3.x on an unknown key).
+    GEMINI_FREE_QUALITY_CASCADE: List[str] = [m.strip() for m in os.getenv(
+        "GEMINI_FREE_QUALITY_CASCADE",
+        "gemini-3.5-flash,gemini-3-flash,gemini-3.1-flash-lite").split(",") if m.strip()]
+    GEMINI_FREE_ECONOMY_CASCADE: List[str] = [m.strip() for m in os.getenv(
+        "GEMINI_FREE_ECONOMY_CASCADE",
+        "gemini-3.1-flash-lite,gemini-2.5-flash,gemini-2.5-flash-lite").split(",") if m.strip()]
+    GEMINI_PAID_ANSWER_MODEL: str = os.getenv("GEMINI_PAID_ANSWER_MODEL", "gemini-2.5-flash")
+    GEMINI_PAID_AGENT_MODEL: str = os.getenv("GEMINI_PAID_AGENT_MODEL", "gemini-2.5-flash-lite")
     VISION_TIMEOUT_SECONDS: int = 180
     VISION_INLINE_MAX_MB: int = 18
     IMAGE_ASSETS_DIR: Path = DATA_DIR / "assets"
+
+    # ========================================================================
+    # Observability (Langfuse)
+    # ========================================================================
+    # Opt-in: everything no-ops when disabled or keys are missing, so the answer
+    # path is never affected. The SDK flushes traces asynchronously (off the request
+    # path). Cloud first; to self-host later ONLY change LANGFUSE_HOST — no code change.
+    LANGFUSE_ENABLED: bool = os.getenv("LANGFUSE_ENABLED", "false").lower() in {"1", "true", "yes"}
+    LANGFUSE_PUBLIC_KEY: str = os.getenv("LANGFUSE_PUBLIC_KEY", "")
+    LANGFUSE_SECRET_KEY: str = os.getenv("LANGFUSE_SECRET_KEY", "")
+    LANGFUSE_HOST: str = os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
+    # Real Gemini pricing (USD per 1M tokens, input/output) — see ai.google.dev/gemini-api/docs/pricing.
+    # We compute per-generation cost ourselves so it doesn't depend on Langfuse knowing the model ID.
+    GEMINI_PRICE_PER_1M: dict = {
+        "gemini-2.5-flash": {"input": 0.30, "output": 2.50},
+        "gemini-2.5-flash-lite": {"input": 0.10, "output": 0.40},
+        "gemini-3.1-flash-lite": {"input": 0.25, "output": 1.50},
+        "gemini-3-flash-preview": {"input": 0.30, "output": 2.50},  # estimate (preview, unpriced)
+        "gemini-3.5-flash": {"input": 1.50, "output": 9.00},
+        "gemini-3.1-pro-preview": {"input": 2.00, "output": 12.00},
+    }
 
     # ========================================================================
     # MinerU Parsing (Ingestion & Parsing layer)
@@ -179,18 +240,24 @@ class Settings(BaseSettings):
     # ========================================================================
     # Evaluation Configuration (RAGAS)
     # ========================================================================
+    # Provider for the RAGAS judge: "gemini" (default, via Gemini's OpenAI-compatible
+    # endpoint) | "fpt" | "local". FPT is decommissioned; Gemini reuses the same
+    # ChatOpenAI/OpenAIEmbeddings path — only the base_url/model/key differ.
+    EVAL_LLM_PROVIDER: str = os.getenv("EVAL_LLM_PROVIDER", "gemini")
 
-    # LLM for RAGAS Evaluation
-    EVAL_LLM_MODEL: str = "gpt-oss-120b"  # FPT Cloud model
-    EVAL_LLM_API_KEY: str = os.getenv("EVAL_LLM_API_KEY", os.getenv("FPT_API_KEY", os.getenv("OPENAI_API_KEY", "")))
-    EVAL_LLM_BASE_URL: str = os.getenv("EVAL_LLM_BASE_URL", "https://mkp-api.fptcloud.com/v1")
+    # LLM for RAGAS Evaluation — defaults to Gemini's OpenAI-compatible endpoint.
+    # Judge on a cheap model; keys default to the Gemini key (set EVAL_LLM_API_KEY to the
+    # PAID key to keep judge spend off the free-tier answer quota).
+    EVAL_LLM_MODEL: str = os.getenv("EVAL_LLM_MODEL", "gemini-2.5-flash-lite")
+    EVAL_LLM_API_KEY: str = os.getenv("EVAL_LLM_API_KEY", os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", "")))
+    EVAL_LLM_BASE_URL: str = os.getenv("EVAL_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
     EVAL_LLM_MAX_RETRIES: int = 5
     EVAL_LLM_TIMEOUT: int = 180  # seconds
 
     # Embeddings for RAGAS Evaluation (can be different from LLM)
-    EVAL_EMBEDDING_MODEL: str = "Vietnamese_Embedding"
-    EVAL_EMBEDDING_API_KEY: str = os.getenv("EVAL_EMBEDDING_API_KEY", os.getenv("EVAL_LLM_API_KEY", os.getenv("FPT_API_KEY", os.getenv("OPENAI_API_KEY", ""))))
-    EVAL_EMBEDDING_BASE_URL: str = os.getenv("EVAL_EMBEDDING_BASE_URL", os.getenv("EVAL_LLM_BASE_URL", "https://mkp-api.fptcloud.com/v1"))
+    EVAL_EMBEDDING_MODEL: str = os.getenv("EVAL_EMBEDDING_MODEL", "gemini-embedding-001")
+    EVAL_EMBEDDING_API_KEY: str = os.getenv("EVAL_EMBEDDING_API_KEY", os.getenv("EVAL_LLM_API_KEY", os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", ""))))
+    EVAL_EMBEDDING_BASE_URL: str = os.getenv("EVAL_EMBEDDING_BASE_URL", os.getenv("EVAL_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/"))
 
     # Evaluation Performance & Rate Limiting
     EVAL_MAX_CONCURRENT: int = 2  # Number of concurrent test cases (lower = safer)

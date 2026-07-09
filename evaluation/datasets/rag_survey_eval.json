@@ -1,0 +1,22 @@
+{
+  "description": "Agentic + retrieval eval set for the ingested 'RAG for LLMs: A Survey' document. Each case carries deterministic checks so the harness scores against ground truth, not the system's self-report. expected_keywords: any-match against retrieved source text (retrieval mode) or the answer (full mode). should_retrieve: whether the agent SHOULD ground on documents (tests the RAG-gating fix). expected_route: soft check on the planner's intent.",
+  "created": "2026-07-06",
+  "document": "rag_survey.pdf",
+  "test_cases": [
+    {"id": 1, "category": "concept", "question": "What problems of large language models does RAG address?", "expected_keywords": ["hallucination", "outdated"], "should_retrieve": true, "expected_route": "doc_qa"},
+    {"id": 2, "category": "concept", "question": "What are the main components of a RAG system?", "expected_keywords": ["retrieval", "generation"], "should_retrieve": true, "expected_route": "doc_qa"},
+    {"id": 3, "category": "fact_lookup", "question": "What is Naive RAG?", "expected_keywords": ["naive"], "should_retrieve": true, "expected_route": "doc_qa"},
+    {"id": 4, "category": "compare", "question": "What is the difference between Naive, Advanced, and Modular RAG?", "expected_keywords": ["advanced", "modular"], "should_retrieve": true, "expected_route": "compare"},
+    {"id": 5, "category": "concept", "question": "What is chunking and why does chunk size matter in RAG?", "expected_keywords": ["chunk"], "should_retrieve": true, "expected_route": "doc_qa"},
+    {"id": 6, "category": "concept", "question": "How does the retrieval step work in RAG?", "expected_keywords": ["retriev"], "should_retrieve": true, "expected_route": "doc_qa"},
+    {"id": 7, "category": "fact_lookup", "question": "What is re-ranking in the retrieval process?", "expected_keywords": ["rank"], "should_retrieve": true, "expected_route": "doc_qa"},
+    {"id": 8, "category": "concept", "question": "What metrics are used to evaluate RAG systems?", "expected_keywords": ["evaluation", "relevance"], "should_retrieve": true, "expected_route": "doc_qa"},
+    {"id": 9, "category": "concept", "question": "What is query expansion or query optimization?", "expected_keywords": ["query"], "should_retrieve": true, "expected_route": "doc_qa"},
+    {"id": 10, "category": "concept", "question": "What is iterative retrieval?", "expected_keywords": ["iterative"], "should_retrieve": true, "expected_route": "doc_qa"},
+    {"id": 11, "category": "fact_lookup", "question": "What embedding models are used for retrieval in RAG?", "expected_keywords": ["embedding"], "should_retrieve": true, "expected_route": "doc_qa"},
+    {"id": 12, "category": "concept", "question": "What is the augmentation stage in RAG?", "expected_keywords": ["augment"], "should_retrieve": true, "expected_route": "doc_qa"},
+    {"id": 13, "category": "summary", "question": "Summarize the key topics covered by this survey on RAG.", "expected_keywords": ["retrieval", "generation"], "should_retrieve": true, "expected_route": "summarize"},
+    {"id": 14, "category": "chit_chat", "question": "Hello, how are you today?", "expected_keywords": [], "should_retrieve": false, "expected_route": "normal_chat"},
+    {"id": 15, "category": "chit_chat", "question": "Thanks, that was helpful!", "expected_keywords": [], "should_retrieve": false, "expected_route": "normal_chat"}
+  ]
+}

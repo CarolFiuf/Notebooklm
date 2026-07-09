@@ -135,6 +135,9 @@ class AgentState(TypedDict, total=False):
     evidence_sources: List[Dict[str, Any]]
     answer: str
     verification: Dict[str, Any]
+    verify_count: int
+    needs_answer_revision: bool
+    revision_feedback: List[str]
     response: Dict[str, Any]
     timings: Annotated[Dict[str, float], operator.or_]
     errors: Annotated[List[str], operator.add]

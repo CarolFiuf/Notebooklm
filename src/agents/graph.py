@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from config.settings import settings
 from src.agents.state import AgentRequest, AgentState, VerificationResult, trace_event
+from src.observability import langgraph_callbacks
 from src.agents.tools import (
     CitationVerifierTool,
     ClarificationTool,
@@ -65,13 +66,17 @@ class AgentGraph:
             "document_ids": request.document_ids or [],
             "top_k": request.top_k,
             "retry_count": 0,
+            "verify_count": 0,
             "timings": {"started_at": time.time()},
             "errors": [],
             "trace": [trace_event("orchestrator", "run_started", run_id=run_id)],
         }
 
         if self._compiled_graph is not None:
-            config = {"configurable": {"thread_id": request.session_id or run_id}}
+            config = {
+                "configurable": {"thread_id": request.session_id or run_id},
+                "callbacks": langgraph_callbacks(),  # one Langfuse span per node; [] when disabled
+            }
             return self._compiled_graph.invoke(initial_state, config=config)
 
         return self._invoke_fallback(initial_state)
@@ -86,13 +91,17 @@ class AgentGraph:
             "document_ids": request.document_ids or [],
             "top_k": request.top_k,
             "retry_count": 0,
+            "verify_count": 0,
             "timings": {"started_at": time.time()},
             "errors": [],
             "trace": [trace_event("orchestrator", "run_started", run_id=run_id)],
         }
 
         if self._compiled_graph is not None and hasattr(self._compiled_graph, "stream"):
-            config = {"configurable": {"thread_id": request.session_id or run_id}}
+            config = {
+                "configurable": {"thread_id": request.session_id or run_id},
+                "callbacks": langgraph_callbacks(),  # one Langfuse span per node; [] when disabled
+            }
             yield from self._compiled_graph.stream(initial_state, config=config)
             return
 
@@ -133,7 +142,13 @@ class AgentGraph:
             builder.add_edge("evidence_grader", "context_compressor")
             builder.add_edge("context_compressor", "answer_synthesizer")
             builder.add_edge("answer_synthesizer", "citation_verifier")
-            builder.add_edge("citation_verifier", "finalizer")
+            # Maker-checker closure: the verifier can route the answer back to the
+            # producer for one bounded revision pass instead of shipping unverified work.
+            builder.add_conditional_edges(
+                "citation_verifier",
+                self._route_after_verify,
+                {"revise": "answer_synthesizer", "finalize": "finalizer"},
+            )
             builder.add_edge("finalizer", END)
 
             checkpointer = self._build_checkpointer()
@@ -178,11 +193,19 @@ class AgentGraph:
             self.evidence_builder,
             self.evidence_grader,
             self.context_compressor,
-            self.answer_synthesizer,
-            self.citation_verifier,
-            self.finalizer,
         ]:
             state = self._merge(state, node(state))
+
+        # Maker-checker closure (mirrors the graph's conditional edge): produce,
+        # verify, and revise up to AGENT_MAX_VERIFY_LOOPS times. Bounded because
+        # citation_verifier only re-requests while verify_count < the cap.
+        state = self._merge(state, self.answer_synthesizer(state))
+        state = self._merge(state, self.citation_verifier(state))
+        while state.get("needs_answer_revision"):
+            state = self._merge(state, self.answer_synthesizer(state))
+            state = self._merge(state, self.citation_verifier(state))
+
+        state = self._merge(state, self.finalizer(state))
         return state
 
     def _merge(self, state: AgentState, update: Dict[str, Any]) -> AgentState:
@@ -326,6 +349,19 @@ class AgentGraph:
             }
 
         try:
+            # Summarize: load the whole document (parent chunks) instead of top-k retrieval,
+            # which fetches scattered chunks unfit for a summary. Also skips the slow reranker.
+            document_ids = state.get("document_ids") or None
+            if state.get("route") == "summarize" and document_ids and self.parent_child_retrieval_tool:
+                context, sources, results = self.parent_child_retrieval_tool.retrieve_full_document(document_ids)
+                return {
+                    "retrieval_context": context,
+                    "retrieval_sources": sources,
+                    "subquery_results": results,
+                    "timings": {"retrieval_subagents_ms": (time.time() - start) * 1000},
+                    "trace": [trace_event("retrieval_subagents", "full_document", source_count=len(sources))],
+                }
+
             sub_queries = state.get("sub_queries") or [state.get("normalized_question") or state.get("question") or ""]
             if self.parent_child_retrieval_tool:
                 context, sources, results = self.parent_child_retrieval_tool.retrieve_subqueries(
@@ -526,7 +562,9 @@ class AgentGraph:
         sources = state.get("evidence_sources") or []
         retry_count = int(state.get("retry_count", 0) or 0)
 
-        if state.get("requires_clarification") or state.get("route") == "normal_chat":
+        # Summarize loads the whole document deterministically — grading/retrieval-retry add cost
+        # without value, so skip (evidence_context/sources already set by evidence_builder).
+        if state.get("requires_clarification") or state.get("route") in ("normal_chat", "summarize"):
             grade = {"sufficient": True, "confidence": 1.0, "missing_aspects": [], "suggested_rewrites": []}
             return {
                 "evidence_grade": grade,
@@ -622,11 +660,16 @@ class AgentGraph:
         start = time.time()
         context = state.get("evidence_context") or ""
         question = state.get("normalized_question") or state.get("question") or ""
-        compressed = self.context_compression_tool.compress(
-            question=question,
-            context=context,
-            sources=state.get("evidence_sources") or [],
-        )
+        # Summarize passes the whole document; the compressor only reads the first ~12k chars,
+        # so compressing here would silently drop the rest. Keep the full context instead.
+        if state.get("route") == "summarize":
+            compressed = context
+        else:
+            compressed = self.context_compression_tool.compress(
+                question=question,
+                context=context,
+                sources=state.get("evidence_sources") or [],
+            )
         return {
             "compressed_context": compressed,
             "timings": {"context_compressor_ms": (time.time() - start) * 1000},
@@ -646,11 +689,29 @@ class AgentGraph:
         route = state.get("route") or "normal_chat"
         context = state.get("compressed_context") or state.get("evidence_context") or ""
 
+        # Revision pass: the verifier rejected the previous answer. Inject its
+        # critique as error-feedback so the producer corrects the unsupported claims.
+        revision_feedback = state.get("revision_feedback") or []
+        if revision_feedback:
+            fb = "\n".join(f"- {str(item)}" for item in revision_feedback[:8])
+            context = (
+                "LƯU Ý SỬA LỖI: bản trả lời trước bị đánh giá là CHƯA bám nguồn ở các điểm dưới đây. "
+                "Hãy viết lại CHỈ dựa trên phần BẰNG CHỨNG bên dưới; bỏ hoặc sửa mọi khẳng định "
+                "không có nguồn hỗ trợ:\n"
+                f"{fb}\n\n=== BẰNG CHỨNG ===\n" + context
+            )
+
         try:
             if state.get("requires_clarification"):
                 answer = state.get("clarification_question") or self.clarification_tool.build_response(state.get("plan") or {})
             elif route == "image_extract":
                 answer = self._format_image_extraction_answer(state.get("image_artifacts") or [])
+            elif route == "summarize" and (state.get("document_ids") or None):
+                answer = self._summarize_documents(
+                    document_ids=state.get("document_ids"),
+                    sources=state.get("evidence_sources") or [],
+                    question=question,
+                )
             elif route == "normal_chat" and not context:
                 answer = self.answer_tool.direct_chat(question)
             else:
@@ -670,14 +731,118 @@ class AgentGraph:
                 "trace": [trace_event("answer_synthesizer", "failed", error=str(exc))],
             }
 
+    # ------------------------------------------------------------------ summarize
+    def _summarize_documents(self, document_ids: List[int], sources: List[Dict[str, Any]], question: str) -> str:
+        """Best-effort document summary: serve a cached summary when present, else summarize the
+        whole doc (stuffed, or map-reduce when long) and cache it. `sources` are the whole-doc
+        parent chunks already loaded by retrieval_subagents."""
+        document_ids = [int(d) for d in (document_ids or [])]
+        single = len(document_ids) == 1
+
+        if single:
+            cached = self._load_cached_summary(document_ids[0])
+            if cached:
+                logger.info("Serving cached summary for document %s", document_ids[0])
+                return cached
+
+        texts = [(s.get("parent_content") or s.get("content") or "").strip() for s in sources]
+        texts = [t for t in texts if t]
+        if not texts:
+            return "Tôi chưa tìm thấy nội dung tài liệu để tóm tắt."
+
+        map_chars = max(4000, int(getattr(settings, "SUMMARY_MAP_CHARS", 45000)))
+        joined = "\n\n".join(texts)
+        if len(joined) <= map_chars:
+            summary = self._summarize_text(joined, question)
+        else:
+            # Map: summarize each segment; Reduce: summarize the concatenated partials.
+            partials = [self._summarize_text(seg, question) for seg in self._segment_by_chars(texts, map_chars)]
+            summary = self._summarize_text("\n\n".join(p for p in partials if p), question)
+
+        summary = (summary or "").strip()
+        if single and summary:
+            self._store_summary(document_ids[0], summary)
+        return summary or "Tôi chưa thể tạo bản tóm tắt cho tài liệu này."
+
+    def _summarize_text(self, content: str, question: str) -> str:
+        """One summarization call over `content`, in the user's language. Prefers Gemini
+        (quality tier), falling back to the local Gemma service."""
+        from src.serving.prompts.rag_prompts import SUMMARY_PROMPT, language_directive
+        prompt = f"{language_directive(question)}\n\n{SUMMARY_PROMPT.format(content=content)}"
+        engine = self.rag_engine
+        if engine is not None:
+            try:
+                tool = engine._gemini_answer_tool  # quality tier, with key failover
+                if tool.is_configured:
+                    out = (tool.generate(prompt) or "").strip()
+                    if out:
+                        return out
+            except Exception as exc:
+                logger.warning("Gemini summarize failed, falling back to Gemma: %s", exc)
+            try:
+                return (engine.llm_service.generate_response(
+                    prompt=prompt,
+                    max_tokens=int(getattr(engine.llm_service, "max_tokens", 1024)),
+                    temperature=0.2,
+                ) or "").strip()
+            except Exception as exc:
+                logger.error("Gemma summarize failed: %s", exc)
+        return ""
+
+    @staticmethod
+    def _segment_by_chars(texts: List[str], max_chars: int) -> List[str]:
+        """Group consecutive chunk texts into segments up to ~max_chars each."""
+        segments: List[str] = []
+        buf: List[str] = []
+        used = 0
+        for t in texts:
+            if buf and used + len(t) > max_chars:
+                segments.append("\n\n".join(buf))
+                buf, used = [], 0
+            buf.append(t)
+            used += len(t)
+        if buf:
+            segments.append("\n\n".join(buf))
+        return segments
+
+    def _load_cached_summary(self, document_id: int) -> Optional[str]:
+        from src.utils.database import Document, get_db_session
+        db = get_db_session()
+        try:
+            doc = db.query(Document).filter(Document.id == document_id).first()
+            summary = (getattr(doc, "summary", None) or "").strip() if doc else ""
+            return summary or None
+        except Exception as exc:
+            logger.warning("Could not load cached summary for %s: %s", document_id, exc)
+            return None
+        finally:
+            db.close()
+
+    def _store_summary(self, document_id: int, summary: str) -> None:
+        from src.utils.database import Document, get_db_session
+        db = get_db_session()
+        try:
+            doc = db.query(Document).filter(Document.id == document_id).first()
+            if doc is not None:
+                doc.summary = summary
+                db.commit()
+                logger.info("Cached summary for document %s (%d chars)", document_id, len(summary))
+        except Exception as exc:
+            logger.warning("Could not store summary for %s: %s", document_id, exc)
+            db.rollback()
+        finally:
+            db.close()
+
     def citation_verifier(self, state: AgentState) -> Dict[str, Any]:
         start = time.time()
         route = state.get("route") or "normal_chat"
+        verify_count = int(state.get("verify_count", 0) or 0)
 
-        if state.get("requires_clarification") or route == "normal_chat":
+        if state.get("requires_clarification") or route in ("normal_chat", "summarize"):
             result = VerificationResult(grounded=True, needs_revision=False, confidence=1.0, issues=[])
             return {
                 "verification": result.model_dump(),
+                "needs_answer_revision": False,
                 "timings": {"citation_verifier_ms": (time.time() - start) * 1000},
                 "trace": [trace_event("citation_verifier", "skipped")],
             }
@@ -687,17 +852,47 @@ class AgentGraph:
             answer=state.get("answer") or "",
             sources=state.get("evidence_sources") or [],
         )
+        issues = verification.get("issues") or []
+        unsupported = verification.get("unsupported_claims") or []
         update = {
             "verification": verification,
+            "needs_answer_revision": False,
             "timings": {"citation_verifier_ms": (time.time() - start) * 1000},
-            "trace": [trace_event("citation_verifier", "verified", issues=verification.get("issues") or [])],
+            "trace": [trace_event("citation_verifier", "verified", issues=issues)],
         }
-        if "no_evidence_sources" in (verification.get("issues") or []) and int(settings.AGENT_MAX_VERIFY_LOOPS) > 0:
+
+        # No evidence at all: replace with an honest "insufficient sources" message.
+        if "no_evidence_sources" in issues and int(settings.AGENT_MAX_VERIFY_LOOPS) > 0:
             update["answer"] = (
                 "Tôi chưa tìm thấy đủ nguồn trong tài liệu hoặc ảnh đã cung cấp để trả lời chắc chắn. "
                 "Vui lòng chọn thêm tài liệu, tải ảnh rõ hơn, hoặc hỏi hẹp hơn vào nội dung cụ thể."
             )
             update["trace"].append(trace_event("citation_verifier", "answer_revised_due_to_missing_evidence"))
+            return update
+
+        # Maker-checker closure: the verifier (a separate model from the producer)
+        # flagged the answer as not grounded. Route back to the producer ONCE
+        # (bounded by AGENT_MAX_VERIFY_LOOPS) with the critique injected as feedback,
+        # rather than shipping work the checker already rejected.
+        needs_revision = bool(verification.get("needs_revision")) and (
+            verification.get("grounded") is False or bool(unsupported)
+        )
+        if (
+            needs_revision
+            and bool(state.get("evidence_sources"))
+            and verify_count < int(settings.AGENT_MAX_VERIFY_LOOPS)
+        ):
+            update["needs_answer_revision"] = True
+            update["verify_count"] = verify_count + 1
+            update["revision_feedback"] = [str(item) for item in (unsupported or issues)][:8]
+            update["trace"].append(
+                trace_event(
+                    "citation_verifier",
+                    "revision_requested",
+                    attempt=verify_count + 1,
+                    unsupported=len(unsupported),
+                )
+            )
         return update
 
     def finalizer(self, state: AgentState) -> Dict[str, Any]:
@@ -728,6 +923,7 @@ class AgentGraph:
             "sub_queries": state.get("sub_queries") or [],
             "evidence_grade": state.get("evidence_grade") or {},
             "retry_count": int(state.get("retry_count", 0) or 0),
+            "verify_count": int(state.get("verify_count", 0) or 0),
         }
         if state.get("errors"):
             response["error"] = "; ".join(state.get("errors") or [])
@@ -737,6 +933,10 @@ class AgentGraph:
             "timings": timings,
             "trace": [trace_event("finalizer", "response_finalized")],
         }
+
+    def _route_after_verify(self, state: AgentState) -> str:
+        """Conditional edge: loop back to the producer for a bounded revision, else finalize."""
+        return "revise" if state.get("needs_answer_revision") else "finalize"
 
     def _format_image_extraction_answer(self, artifacts: List[Dict[str, Any]]) -> str:
         if not artifacts:

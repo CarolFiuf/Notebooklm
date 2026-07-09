@@ -33,7 +33,7 @@ services:
 
   # Qdrant Vector Database
   qdrant:
-    image: qdrant/qdrant:v1.15
+    image: qdrant/qdrant:v1.18  # match pinned qdrant-client 1.18 (requirements.lock)
     container_name: notebooklm-qdrant
     restart: unless-stopped
     environment:
@@ -198,11 +198,19 @@ services:
       - AGENT_ENABLE_CONTEXT_COMPRESSION=${AGENT_ENABLE_CONTEXT_COMPRESSION:-true}
       - VISION_PROVIDER=${VISION_PROVIDER:-gemini}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_API_KEY_PAID=${GEMINI_API_KEY_PAID:-}
       - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
       - VISION_API_KEY=${VISION_API_KEY:-}
       - VISION_MODEL=${VISION_MODEL:-gemini-2.5-flash}
       - GEMINI_TEXT_MODEL=${GEMINI_TEXT_MODEL:-gemini-2.5-flash}
-      # Ragas evaluation (judge LLM + embeddings)
+      # Observability (Langfuse) — opt-in; no-ops when disabled/unset
+      - LANGFUSE_ENABLED=${LANGFUSE_ENABLED:-false}
+      - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY:-}
+      - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY:-}
+      - LANGFUSE_HOST=${LANGFUSE_HOST:-https://cloud.langfuse.com}
+      # Ragas evaluation (judge LLM + embeddings). Endpoint-agnostic OpenAI-compatible client:
+      # point EVAL_LLM_* at OpenAI OR Gemini's OpenAI-compat endpoint. FPT decommissioned.
+      - EVAL_LLM_PROVIDER=${EVAL_LLM_PROVIDER:-gemini}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - EVAL_LLM_API_KEY=${EVAL_LLM_API_KEY:-}
       - EVAL_LLM_MODEL=${EVAL_LLM_MODEL:-gpt-5-nano}

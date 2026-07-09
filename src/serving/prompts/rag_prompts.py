@@ -7,6 +7,24 @@ render (system, user) pairs into a model family's native chat template.
 
 from langchain_core.prompts import PromptTemplate, ChatPromptTemplate
 
+# Vietnamese-specific letters — presence flags Vietnamese text (vs English) cheaply.
+_VI_CHARS = set(
+    "ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ"
+)
+
+
+def looks_vietnamese(text: str) -> bool:
+    """Heuristic: any Vietnamese diacritic letter -> treat the text as Vietnamese."""
+    return any(ch in _VI_CHARS for ch in (text or "").lower())
+
+
+def language_directive(text: str) -> str:
+    """Instruction telling the model to answer in the same language as the user's text."""
+    if looks_vietnamese(text):
+        return "Hãy trả lời bằng tiếng Việt."
+    return "Answer in English."
+
+
 # ============================================================================
 # String constants
 # ============================================================================

@@ -161,11 +161,12 @@ def evaluate_with_ragas(
         llm = None
         embeddings = None
 
-        if llm_provider == "fpt":
-            # FPT Cloud configuration from settings
+        if llm_provider in ("fpt", "gemini", "openai"):
+            # OpenAI-compatible endpoint (FPT decommissioned; "gemini" points EVAL_LLM_BASE_URL
+            # at Gemini's OpenAI-compatible API — same client, only base_url/model/key differ).
             from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
-            # Get API key from settings (reads from env: EVAL_LLM_API_KEY -> FPT_API_KEY -> OPENAI_API_KEY)
+            # Get API key from settings (env chain: EVAL_LLM_API_KEY -> GEMINI_API_KEY -> GOOGLE_API_KEY)
             api_key = settings.EVAL_LLM_API_KEY
 
             if not api_key:
@@ -216,7 +217,7 @@ def evaluate_with_ragas(
         if llm:
             from ragas.llms import LangChainLLMWrapper
             # Use bypass_n for custom endpoints (FPT, local)
-            bypass_n = llm_provider in ["fpt", "local"]
+            bypass_n = llm_provider in ["fpt", "gemini", "openai", "local"]
             ragas_kwargs['llm'] = LangChainLLMWrapper(llm, bypass_n=bypass_n)
 
         if embeddings:

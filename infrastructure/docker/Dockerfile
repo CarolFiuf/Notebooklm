@@ -36,11 +36,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libreoffice \
     && rm -rf /var/lib/apt/lists/*
 
-# Single-env install: MinerU is in requirements.txt and drives the heavy ML pins;
-# other ML libs are kept loose so pip finds one solution. `mineru` ends up on PATH.
-COPY requirements.txt /app/
+# Single-env install. Prefer requirements.lock (exact, fully-pinned, VERIFIED to
+# run M1 — no resolver work, avoids pip "resolution-too-deep"). Falls back to
+# requirements.txt (loose ranges = source of intent) if the lock is absent.
+# Refresh the lock with: docker compose exec -T notebooklm-app pip freeze > requirements.lock
+COPY requirements.txt requirements.lock* /app/
 RUN pip install --no-cache-dir --upgrade pip \
- && pip install --no-cache-dir -r requirements.txt
+ && if [ -f requirements.lock ]; then \
+        echo "Installing from requirements.lock (pinned)" && \
+        pip install --no-cache-dir -r requirements.lock ; \
+    else \
+        echo "requirements.lock not found, using requirements.txt" && \
+        pip install --no-cache-dir -r requirements.txt ; \
+    fi
 
 # Copy application code
 COPY . /app/

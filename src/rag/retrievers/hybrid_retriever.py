@@ -7,6 +7,8 @@ The old in-memory BM25 / LangChain EnsembleRetriever are gone (Qdrant does fusio
 import logging
 from typing import Any, Dict, List, Optional
 
+from config.settings import settings
+
 logger = logging.getLogger(__name__)
 
 _reranker = None
@@ -47,7 +49,8 @@ class HybridRetriever:
         try:
             self.metrics["total_searches"] += 1
             should_rerank = (use_reranking if use_reranking is not None else self.enable_reranking) and bool(self._reranker)
-            fetch_k = top_k * 3 if should_rerank else top_k
+            # Cap the rerank candidate pool: the CPU cross-encoder is ~2s/doc, so fewer = faster.
+            fetch_k = min(top_k * 3, settings.RERANK_CANDIDATES_MAX) if should_rerank else top_k
 
             q = self.embedding_service.encode_query(query)
             results = self.vector_store.hybrid_search(

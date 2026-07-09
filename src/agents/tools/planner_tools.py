@@ -9,7 +9,7 @@ class PlannerTool:
     """Gemini planner with deterministic fallback."""
 
     def __init__(self, gemini: Optional[GeminiTextTool] = None):
-        self.gemini = gemini or GeminiTextTool()
+        self.gemini = gemini or GeminiTextTool(tier="economy")
 
     def plan(
         self,
@@ -31,9 +31,17 @@ class PlannerTool:
 Bạn là planner cho hệ thống Document Intelligence (hỏi-đáp trên tài liệu doanh nghiệp đa định dạng).
 Trả về DUY NHẤT một JSON object hợp lệ, không markdown.
 
+Bối cảnh quan trọng: hệ thống LUÔN có sẵn một kho tài liệu đã index để tra cứu.
+Khi chưa chọn Document IDs, retrieval sẽ tìm trên TOÀN BỘ kho, nên "chưa chọn tài liệu"
+KHÔNG có nghĩa là không được retrieve.
+
 Nhiệm vụ:
 - Phân loại intent: normal_chat, doc_qa, summarize, compare, image_extract, image_qa.
 - Xác định có cần retrieval, image, metadata, clarification không.
+- QUY TẮC retrieval: với BẤT KỲ câu hỏi tìm thông tin/sự kiện/khái niệm/định nghĩa nào,
+  đặt needs_retrieval=true (kể cả khi Document IDs trống → tìm toàn kho). Chỉ đặt
+  needs_retrieval=false và intent=normal_chat cho chào hỏi, cảm ơn, tán gẫu thuần túy,
+  hoặc câu hỏi về chính trợ lý — những trường hợp không cần tra cứu tài liệu.
 - Nếu câu hỏi nhiều phần hoặc multi-hop, tách thành sub_queries ngắn, tối đa {settings.AGENT_MAX_SUB_QUERIES}.
 - Nếu câu hỏi mơ hồ, đặt needs_clarification=true và viết clarification_question.
 

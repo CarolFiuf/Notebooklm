@@ -1,0 +1,120 @@
+# Langfuse v3 SELF-HOST stack (for LATER — Cloud is used first).
+# ---------------------------------------------------------------------------
+# The app code does NOT change between Cloud and self-host. To migrate:
+#   1) docker compose -f infrastructure/docker/docker-compose.yml \
+#                     -f infrastructure/docker/docker-compose.langfuse.yml up -d
+#   2) Open http://localhost:3000, create a project, copy the public/secret keys.
+#   3) In .env set:  LANGFUSE_HOST=http://langfuse-web:3000  (app→web over the compose network)
+#                    LANGFUSE_PUBLIC_KEY=...  LANGFUSE_SECRET_KEY=...  LANGFUSE_ENABLED=true
+#   4) docker compose ... up -d   (recreate the app so it picks up the env)
+#
+# Langfuse v3 requires ClickHouse (analytics) + S3/MinIO (event/media blobs) in addition to
+# Postgres + Redis (both reused from the main compose). Budget ~3-5GB RAM.
+# ALL ports bound to 127.0.0.1 — never expose these publicly.
+#
+# ⚠️ Replace every "CHANGE_ME_*" secret before first boot. These are infra secrets, not app keys.
+
+services:
+  langfuse-web:
+    image: langfuse/langfuse:3
+    container_name: notebooklm-langfuse-web
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_started
+      minio:
+        condition: service_started
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-password}@postgres:5432/langfuse
+      # Langfuse creates/uses its own DB "langfuse" on the shared Postgres; ensure it exists
+      # (createdb langfuse) or point at a dedicated instance.
+      NEXTAUTH_URL: http://localhost:3000
+      NEXTAUTH_SECRET: CHANGE_ME_nextauth_secret
+      SALT: CHANGE_ME_salt
+      ENCRYPTION_KEY: CHANGE_ME_32_byte_hex_0000000000000000000000000000000000000000000000000000000000000000
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: CHANGE_ME_clickhouse_password
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: CHANGE_ME_minio_password
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+    networks:
+      - notebooklm-network
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    container_name: notebooklm-langfuse-worker
+    restart: unless-stopped
+    depends_on:
+      clickhouse:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-password}@postgres:5432/langfuse
+      SALT: CHANGE_ME_salt
+      ENCRYPTION_KEY: CHANGE_ME_32_byte_hex_0000000000000000000000000000000000000000000000000000000000000000
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: CHANGE_ME_clickhouse_password
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: CHANGE_ME_minio_password
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+    networks:
+      - notebooklm-network
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3
+    container_name: notebooklm-clickhouse
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: CHANGE_ME_clickhouse_password
+    volumes:
+      - langfuse_clickhouse_data:/var/lib/clickhouse
+    ports:
+      - "127.0.0.1:8123:8123"
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    networks:
+      - notebooklm-network
+
+  minio:
+    image: minio/minio
+    container_name: notebooklm-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: CHANGE_ME_minio_password
+    volumes:
+      - langfuse_minio_data:/data
+    ports:
+      - "127.0.0.1:9090:9000"
+      - "127.0.0.1:9091:9001"
+    networks:
+      - notebooklm-network
+
+volumes:
+  langfuse_clickhouse_data:
+    name: notebooklm_langfuse_clickhouse_data
+  langfuse_minio_data:
+    name: notebooklm_langfuse_minio_data

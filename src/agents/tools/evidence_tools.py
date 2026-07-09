@@ -6,15 +6,18 @@ from src.agents.tools.gemini_text import GeminiTextTool
 
 class EvidenceGraderTool:
     def __init__(self, gemini: Optional[GeminiTextTool] = None):
-        self.gemini = gemini or GeminiTextTool()
+        self.gemini = gemini or GeminiTextTool(tier="economy")
 
     def grade(self, question: str, sources: List[Dict[str, Any]], retry_count: int = 0) -> Dict[str, Any]:
         fallback = self._fallback_grade(question, sources, retry_count)
         if not self.gemini.is_configured:
             return fallback
 
+        # Grade against full parent_content (same evidence used for answering),
+        # not the 300-char content_preview, so sufficiency isn't misjudged.
+        GRADE_SOURCE_CHARS = 1500
         source_preview = "\n\n".join(
-            f"[{idx + 1}] {source.get('content_preview') or source.get('content', '')[:500]}"
+            f"[{idx + 1}] {(source.get('parent_content') or source.get('content') or source.get('content_preview') or '')[:GRADE_SOURCE_CHARS]}"
             for idx, source in enumerate(sources[:8])
         )
         prompt = f"""
@@ -67,7 +70,7 @@ Bằng chứng:
 
 class ContextCompressionTool:
     def __init__(self, gemini: Optional[GeminiTextTool] = None):
-        self.gemini = gemini or GeminiTextTool()
+        self.gemini = gemini or GeminiTextTool(tier="economy")
 
     def compress(self, question: str, context: str, sources: List[Dict[str, Any]]) -> str:
         if not context.strip():
@@ -94,15 +97,19 @@ Bằng chứng:
 
 class CitationVerifierTool:
     def __init__(self, gemini: Optional[GeminiTextTool] = None):
-        self.gemini = gemini or GeminiTextTool()
+        self.gemini = gemini or GeminiTextTool(tier="quality")  # gates correctness
 
     def verify(self, question: str, answer: str, sources: List[Dict[str, Any]]) -> Dict[str, Any]:
         fallback = self._fallback_verify(answer, sources)
         if not self.gemini.is_configured:
             return fallback
 
+        # Verify against the SAME evidence the answer was generated from (full
+        # parent_content), not the 300-char content_preview — otherwise the
+        # verifier judges truncated snippets and raises false "unsupported" flags.
+        VERIFY_SOURCE_CHARS = 1500
         source_preview = "\n\n".join(
-            f"[{idx + 1}] {source.get('content_preview') or source.get('content', '')[:500]}"
+            f"[{idx + 1}] {(source.get('parent_content') or source.get('content') or source.get('content_preview') or '')[:VERIFY_SOURCE_CHARS]}"
             for idx, source in enumerate(sources[:8])
         )
         prompt = f"""

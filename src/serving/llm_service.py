@@ -92,6 +92,18 @@ class LlamaCppService:
         text = re.sub(r'<\|?channel\|?>\s*(thought|analysis|reasoning|final|response|answer)?\s*',
                       '', text, flags=re.IGNORECASE)
 
+        # Step 0c: mangled channel primer. llama.cpp can detokenize Gemma's
+        # generation primer "<|channel>thought\n<channel|>" imperfectly, dropping
+        # the angle brackets and leaving a bare keyword line at the very start,
+        # e.g. "sthought\nRAG..." or "thought\n...". Only strip when the keyword
+        # is a standalone leading line (anchored + followed by a newline), so we
+        # never eat the word "thought/analysis" occurring inside a real answer.
+        text = re.sub(
+            r'^\s*[^\w\n]{0,4}\w{0,3}?(?:thought|analysis|reasoning|final|response|answer)s?'
+            r'\s*[:\-]*\s*[\r\n]+',
+            '', text, flags=re.IGNORECASE
+        )
+
         # Step 1: closed <think>...</think> blocks (Qwen3 official format)
         text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
 
@@ -269,6 +281,30 @@ class LlamaCppService:
                 logger.info("=" * 80)
 
                 logger.debug(f"Generated response: {generated_text[:100]}...")
+
+                # Off-path generation logging (no-op when Langfuse disabled). Local model =>
+                # cost 0; the signal is latency + token volume. Adapt llama.cpp's usage dict
+                # (prompt_tokens/completion_tokens) to the field names log_generation expects.
+                try:
+                    from types import SimpleNamespace
+                    from src.observability import log_generation
+                    u = response.get("usage") or {}
+                    usage = SimpleNamespace(
+                        prompt_token_count=int(u.get("prompt_tokens", 0) or 0),
+                        candidates_token_count=int(u.get("completion_tokens", 0) or 0),
+                        total_token_count=int(u.get("total_tokens", 0) or 0),
+                    )
+                    log_generation(
+                        model=settings.LLM_MODEL_NAME,
+                        tier="local",
+                        input_text=prompt,
+                        output_text=generated_text,
+                        usage=usage,
+                        cost={"input": 0.0, "output": 0.0, "total": 0.0},
+                        name="gemma",
+                    )
+                except Exception:
+                    pass
                 return generated_text
             else:
                 logger.warning("No response generated from llama.cpp")

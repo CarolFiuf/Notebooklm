@@ -29,6 +29,8 @@ class RAGEngine:
             self.embedding_service = EmbeddingService()
             self.vector_store = QdrantVectorStore()
             self.llm_service = LlamaCppService()
+            # Lazily-built Gemini adapter for answer synthesis (see LLM_ANSWER_PROVIDER).
+            self._gemini_answer_tool_cached = None
 
             # Hybrid retriever: Qdrant dense+sparse RRF → rerank
             self.hybrid_retriever = HybridRetriever(
@@ -186,11 +188,48 @@ class RAGEngine:
 
         return "\n\n".join(context_parts), sources
     
+    def _answer_provider(self) -> str:
+        return str(getattr(settings, "LLM_ANSWER_PROVIDER", "gemma") or "gemma").strip().lower()
+
+    @property
+    def _gemini_answer_tool(self):
+        """Lazily built Gemini text adapter (shares GeminiTextTool with the agent nodes)."""
+        if self._gemini_answer_tool_cached is None:
+            from src.agents.tools.gemini_text import GeminiTextTool
+            self._gemini_answer_tool_cached = GeminiTextTool(tier="quality")
+        return self._gemini_answer_tool_cached
+
+    def _answer_with_gemini(self, question: str, context: str) -> Optional[str]:
+        """Synthesise the answer via Gemini. Returns None on any failure (missing key,
+        API error, empty output) so the caller transparently falls back to local Gemma.
+        No token truncation needed here — Gemini's context window dwarfs the prompt."""
+        tool = self._gemini_answer_tool
+        if not tool.is_configured:
+            return None
+        try:
+            from src.serving.prompts.rag_prompts import language_directive
+            user_msg = RAG_USER_PROMPT.format(context=context, question=question)
+            prompt = f"{RAG_SYSTEM_PROMPT}\n\n{language_directive(question)}\n\n{user_msg}"
+            answer = (tool.generate(prompt) or "").strip()
+            if not answer:
+                return None
+            logger.info("Answer synthesised via Gemini (%s)", tool.model)
+            return answer
+        except Exception as exc:
+            logger.warning("Gemini answer failed, falling back to local Gemma: %s", exc)
+            return None
+
     def _generate_answer(self, question: str, context: str) -> str:
         """
         ✅ FIXED: Generate answer with optimized tokenization (tokenize once)
         """
         try:
+            # Prefer Gemini when configured (fast); fall through to local Gemma otherwise.
+            if self._answer_provider() == "gemini":
+                gemini_answer = self._answer_with_gemini(question, context)
+                if gemini_answer is not None:
+                    return gemini_answer
+
             max_new_tokens = int(getattr(self.llm_service, "max_tokens", settings.LLM_MAX_TOKENS) or 1024)
 
             # ✅ FIX: Tokenize context and question ONCE
@@ -237,9 +276,10 @@ class RAGEngine:
             # Build final prompt using the model family's native chat template
             # (Gemma <start_of_turn> / Qwen ChatML). LangChain's .format() emits
             # generic "System:\nHuman:" text which the base GGUF doesn't recognise.
+            from src.serving.prompts.rag_prompts import language_directive
             user_msg = RAG_USER_PROMPT.format(context=context, question=question)
             prompt = format_chat_prompt(
-                system=RAG_SYSTEM_PROMPT, user=user_msg,
+                system=f"{RAG_SYSTEM_PROMPT}\n\n{language_directive(question)}", user=user_msg,
                 family=self.llm_service.model_family,
             )
 

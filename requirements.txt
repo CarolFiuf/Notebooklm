@@ -20,6 +20,7 @@ langgraph>=0.2.60,<0.5
 langgraph-checkpoint-postgres>=2.0.0,<3
 qdrant-client>=1.12,<2  # dense + sparse named vectors, native RRF hybrid
 tenacity>=8.2.0,<9  # Retry logic for error recovery
+langfuse>=3,<4  # LLM observability (traces/cost/latency/scores). v3 = OTEL-based. Pulls opentelemetry/httpx/backoff only (no torch/transformers) — safe for the resolver.
 
 # Evaluation deps (ragas, datasets, langchain-openai) → requirements-eval.txt (not in image)
 

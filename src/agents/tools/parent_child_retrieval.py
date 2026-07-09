@@ -55,6 +55,75 @@ class ParentChildRetrievalTool:
 
         return "\n\n".join(context_parts), sources, results
 
+    def retrieve_full_document(
+        self,
+        document_ids: List[int],
+        max_chars: Optional[int] = None,
+    ) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Load whole-document context (all parent chunks, in order) for summarization.
+
+        Top-k semantic retrieval fetches a few scattered chunks — fine for Q&A, wrong for a
+        summary (it grabs whatever matches the vague query, e.g. tables/references). This
+        instead concatenates the document's parent chunks so the model sees the full text.
+        Also skips the reranker entirely, so summaries are fast.
+        """
+        if not document_ids:
+            return "", [], []
+        cap = int(max_chars if max_chars is not None else getattr(settings, "SUMMARY_CONTEXT_MAX_CHARS", 120000))
+
+        db = get_db_session()
+        try:
+            docs = {d.id: d for d in db.query(Document).filter(Document.id.in_(document_ids)).all()}
+            sources: List[Dict[str, Any]] = []
+            context_parts: List[str] = []
+            used = 0
+            for doc_id in document_ids:
+                chunks = (
+                    db.query(DocumentChunk)
+                    .filter(DocumentChunk.document_id == doc_id, DocumentChunk.chunk_role == "parent")
+                    .order_by(DocumentChunk.chunk_index)
+                    .all()
+                )
+                if not chunks:  # doc has no parent/child split -> use its non-child chunks
+                    chunks = (
+                        db.query(DocumentChunk)
+                        .filter(DocumentChunk.document_id == doc_id, DocumentChunk.chunk_role != "child")
+                        .order_by(DocumentChunk.chunk_index)
+                        .all()
+                    )
+                doc = docs.get(doc_id)
+                for chunk in chunks:
+                    content = (chunk.content or "").strip()
+                    if not content:
+                        continue
+                    if used + len(content) > cap:
+                        break
+                    used += len(content)
+                    idx = len(context_parts) + 1
+                    context_parts.append(f"[Source {idx}] {content}")
+                    sources.append({
+                        "source_type": "text",
+                        "document_id": doc_id,
+                        "document_filename": doc.original_filename if doc else None,
+                        "chunk_index": chunk.chunk_index,
+                        "parent_chunk_id": chunk.id,
+                        "content": content,
+                        "parent_content": content,
+                        "content_preview": content[:300],
+                        "score": 1.0,
+                        "metadata": {
+                            "chunk_role": chunk.chunk_role,
+                            "structure_path": chunk.structure_path,
+                            "page_number": chunk.page_number,
+                            "retrieval_method": "full_document",
+                        },
+                    })
+            context = "\n\n".join(context_parts)
+            results = [{"query": "__full_document__", "sources": sources}]
+            return context, sources, results
+        finally:
+            db.close()
+
     def retrieve_one(
         self,
         query: str,
